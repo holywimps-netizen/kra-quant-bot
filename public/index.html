@@ -1,0 +1,1131 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KRA 경마 퀀트 리서치 — 8대 지표 · 6축 변수 분석</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+  <style>
+    :root {
+      --bg: #f4f6fa;
+      --surface: #ffffff;
+      --surface-soft: #f8fafc;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-sub: #475569;
+      --text-muted: #64748b;
+      --primary: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --emerald: #059669;
+      --emerald-soft: #ecfdf5;
+      --amber: #d97706;
+      --amber-soft: #fffbeb;
+      --amber-border: #fde68a;
+      --rose: #dc2626;
+      --rose-soft: #fef2f2;
+      --rose-border: #fecaca;
+      --radius: 14px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .topbar-inner {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-badge {
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #1d4ed8, #0f172a);
+      color: #fff;
+      font-weight: 800;
+      font-size: 14px;
+      display: grid;
+      place-items: center;
+      letter-spacing: -0.02em;
+    }
+    .brand-title {
+      font-size: 17px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+    .brand-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .nav-tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--surface-soft);
+      padding: 4px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+    .nav-tab {
+      border: 0;
+      background: transparent;
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 7px 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .nav-tab.active {
+      background: var(--surface);
+      color: var(--primary);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+
+    .status-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--emerald);
+      background: var(--emerald-soft);
+      border: 1px solid #a7f3d0;
+      padding: 5px 10px;
+      border-radius: 999px;
+    }
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--emerald);
+    }
+    .btn-icon {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .btn-icon:hover { background: var(--surface-soft); border-color: var(--border-strong); }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 18px;
+    }
+
+    .controls-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .chip-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .chip-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      margin-right: 4px;
+    }
+    .chip {
+      border: 1px solid var(--border);
+      background: var(--surface-soft);
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .chip:hover { border-color: var(--primary); color: var(--primary); }
+    .chip.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .stat-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 14px;
+      box-shadow: var(--shadow);
+    }
+    .stat-label { font-size: 12px; color: var(--text-muted); font-weight: 600; }
+    .stat-value { font-size: 20px; font-weight: 800; margin-top: 2px; letter-spacing: -0.02em; }
+    .stat-sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
+    .race-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .race-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .race-header {
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      user-select: none;
+      flex-wrap: wrap;
+    }
+    .race-header:hover { background: #fafcff; }
+    .race-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .meet-badge {
+      font-size: 12px;
+      font-weight: 800;
+      padding: 4px 10px;
+      border-radius: 8px;
+      color: #fff;
+    }
+    .meet-1 { background: #1d4ed8; }
+    .meet-2 { background: #0f766e; }
+    .meet-3 { background: #7c3aed; }
+    .race-title {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+    .race-meta {
+      font-size: 13px;
+      color: var(--text-sub);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .meta-tag {
+      background: var(--surface-soft);
+      border: 1px solid var(--border);
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .race-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .badge-upcoming { background: var(--primary-soft); color: var(--primary); }
+    .badge-finished { background: #f1f5f9; color: #334155; }
+    .badge-vol-none { background: var(--emerald-soft); color: var(--emerald); }
+    .badge-vol-caution { background: var(--amber-soft); color: var(--amber); border: 1px solid var(--amber-border); }
+    .badge-vol-warning { background: var(--rose-soft); color: var(--rose); border: 1px solid var(--rose-border); }
+    .chevron {
+      font-size: 12px;
+      color: var(--text-muted);
+      transition: transform 0.15s ease;
+    }
+    .race-card.open .chevron { transform: rotate(180deg); }
+
+    .race-body {
+      display: none;
+      border-top: 1px solid var(--border);
+      padding: 14px 16px 16px;
+      background: #fcfdff;
+    }
+    .race-card.open .race-body { display: block; }
+
+    .vol-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .vol-bar.none { background: var(--emerald-soft); color: #065f46; border: 1px solid #a7f3d0; }
+    .vol-bar.caution { background: var(--amber-soft); color: #92400e; border: 1px solid var(--amber-border); }
+    .vol-bar.warning { background: var(--rose-soft); color: #991b1b; border: 1px solid var(--rose-border); }
+    .vol-pill {
+      background: rgba(255, 255, 255, 0.85);
+      border: 1px solid currentColor;
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .result-banner {
+      background: linear-gradient(90deg, #eff6ff, #f8fafc);
+      border: 1px solid #bfdbfe;
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 13px;
+    }
+    .podium-chip {
+      background: #fff;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-weight: 700;
+      font-size: 12px;
+    }
+
+    .table-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .table-hint { font-size: 12px; color: var(--text-muted); }
+    .sort-group { display: flex; gap: 5px; flex-wrap: wrap; }
+    .sort-btn {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text-sub);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .sort-btn.active {
+      background: #0f172a;
+      color: #fff;
+      border-color: #0f172a;
+    }
+
+    .table-scroll {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #fff;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 960px;
+      font-size: 12.5px;
+    }
+    th {
+      background: var(--surface-soft);
+      color: var(--text-sub);
+      font-weight: 700;
+      text-align: center;
+      padding: 9px 7px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      font-size: 11.5px;
+    }
+    td {
+      padding: 9px 7px;
+      border-bottom: 1px solid #f1f5f9;
+      text-align: center;
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: 0; }
+    tr:hover td { background: #f8fbff; }
+    td.left, th.left { text-align: left; padding-left: 10px; }
+
+    .gate-num {
+      display: inline-grid;
+      place-items: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      background: #0f172a;
+      color: #fff;
+      font-weight: 800;
+      font-size: 12px;
+    }
+    .horse-link {
+      border: 0;
+      background: none;
+      padding: 0;
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 800;
+      color: var(--text);
+      cursor: pointer;
+      text-align: left;
+    }
+    .horse-link:hover { color: var(--primary); text-decoration: underline; }
+    .sub-line { font-size: 11px; color: var(--text-muted); margin-top: 1px; }
+    .mini-badge {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+      margin-left: 4px;
+    }
+    .style-badge { background: #e0e7ff; color: #3730a3; }
+    .chg-badge { background: #fef3c7; color: #b45309; }
+
+    .tasf-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 3px;
+    }
+    .tasf-bar {
+      width: 56px;
+      height: 5px;
+      border-radius: 999px;
+      background: #e2e8f0;
+      overflow: hidden;
+    }
+    .tasf-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #3b82f6, #1d4ed8);
+    }
+
+    .val-pos { color: var(--emerald); font-weight: 700; }
+    .val-neg { color: var(--rose); font-weight: 700; }
+    .val-mid { color: var(--text-sub); font-weight: 600; }
+
+    .recent-dots { display: inline-flex; gap: 3px; }
+    .recent-dot {
+      display: inline-grid;
+      place-items: center;
+      width: 19px;
+      height: 19px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 800;
+      background: #f1f5f9;
+      color: #475569;
+    }
+    .recent-dot.top1 { background: #fef08a; color: #854d0e; }
+    .recent-dot.top3 { background: #dcfce7; color: #166534; }
+
+    /* Horse encyclopedia */
+    .search-bar {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .search-input {
+      flex: 1;
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-family: inherit;
+      font-size: 14px;
+      background: #fff;
+    }
+    .btn-primary {
+      border: 0;
+      background: var(--primary);
+      color: #fff;
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 700;
+      padding: 10px 18px;
+      border-radius: 10px;
+      cursor: pointer;
+    }
+    .horse-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 10px;
+    }
+    .horse-card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 14px;
+      cursor: pointer;
+      box-shadow: var(--shadow);
+      transition: border-color 0.15s ease;
+    }
+    .horse-card:hover { border-color: var(--primary); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.52);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 60;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: #fff;
+      border-radius: 16px;
+      width: 100%;
+      max-width: 780px;
+      max-height: 86vh;
+      overflow: auto;
+      padding: 18px 20px;
+      box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+    }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 14px;
+    }
+
+    .empty-box {
+      background: #fff;
+      border: 1px dashed var(--border-strong);
+      border-radius: var(--radius);
+      padding: 36px 18px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 14px;
+    }
+
+    footer {
+      max-width: 1280px;
+      margin: 24px auto 36px;
+      padding: 0 18px;
+      font-size: 12px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    @media (max-width: 768px) {
+      .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .topbar-inner { padding: 10px 14px; }
+      .container { padding: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-badge">KRA</div>
+        <div>
+          <div class="brand-title">KRA 경마 퀀트 리서치</div>
+          <div class="brand-sub">8대 상세 지표 · 6축 변수 경보 · 공정 승률</div>
+        </div>
+      </div>
+
+      <div class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-view="races">주간 경주 분석</button>
+        <button class="nav-tab" data-view="horses">경주마 백과</button>
+      </div>
+
+      <div class="status-wrap">
+        <span class="status-pill" id="apiStatusPill">
+          <span class="status-dot"></span>
+          <span id="apiStatusText">데이터 불러오는 중...</span>
+        </span>
+        <button class="btn-icon" id="btnRefresh" type="button">새로고침</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- 주간 경주 뷰 -->
+    <section id="viewRaces">
+      <div class="controls-card">
+        <div class="control-row">
+          <div class="chip-group" id="dateChips">
+            <span class="chip-label">경주일</span>
+          </div>
+          <div class="chip-group" id="meetChips">
+            <span class="chip-label">경마장</span>
+            <button class="chip active" data-meet="">전체</button>
+            <button class="chip" data-meet="1">서울</button>
+            <button class="chip" data-meet="3">부경</button>
+            <button class="chip" data-meet="2">제주</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="summary-strip" id="summaryStrip">
+        <div class="stat-box">
+          <div class="stat-label">선택 경주일</div>
+          <div class="stat-value" id="statDate">-</div>
+          <div class="stat-sub" id="statMeet">전체 경마장</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">분석 경주 수</div>
+          <div class="stat-value" id="statCount">0경주</div>
+          <div class="stat-sub" id="statRunners">출전마 합계 0두</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">6축 변수 경보</div>
+          <div class="stat-value" id="statVol">0경주</div>
+          <div class="stat-sub">주의·경고 발생 경주</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">주로 함수율</div>
+          <div class="stat-value" id="statTrack">-</div>
+          <div class="stat-sub">당일 기준 자동 갱신</div>
+        </div>
+      </div>
+
+      <div class="race-list" id="raceList">
+        <div class="empty-box">경주 데이터를 불러오는 중입니다...</div>
+      </div>
+    </section>
+
+    <!-- 경주마 백과 뷰 -->
+    <section id="viewHorses" style="display:none;">
+      <div class="controls-card">
+        <form class="search-bar" id="horseSearchForm">
+          <input class="search-input" id="horseQuery" type="text" placeholder="마명을 입력하세요 (예: 퀘스트워) — 비워두고 검색하면 최근 누적 마필 표시" />
+          <button class="btn-primary" type="submit">검색</button>
+        </form>
+        <div class="table-hint">경주 종료 성적(`results` 모드)이 누적될수록 마필별 혈통·최고 보정스피드·과거 경주 기록이 자동으로 채워집니다.</div>
+      </div>
+      <div id="horseResults" class="horse-grid"></div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="horseModal">
+    <div class="modal">
+      <div class="modal-head">
+        <strong id="modalHorseTitle" style="font-size:17px;">경주마 상세</strong>
+        <button class="btn-icon" id="btnCloseModal" type="button">닫기</button>
+      </div>
+      <div id="modalHorseBody">불러오는 중...</div>
+    </div>
+  </div>
+
+  <footer>
+    데이터 출처: 공공데이터포털 한국마사회(KRA) OpenAPI · 본 사이트의 8대 지표·6축 변수·공정 승률은 계량 분석 참고용 정보입니다.
+  </footer>
+
+  <script>
+    const API_BASE = "https://kra-quant-api.holywimps.workers.dev";
+    const MEET_LABELS = { 1: "서울", 2: "제주", 3: "부경" };
+    const DAY_NAMES = ["일", "월", "화", "수", "목", "금", "토"];
+
+    const state = {
+      date: "",
+      meet: "",
+      availableDates: [],
+      races: [],
+      openRaceIds: new Set(),
+      sortByRace: {},
+    };
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatDateLabel(yyyymmdd) {
+      if (!yyyymmdd || yyyymmdd.length !== 8) return yyyymmdd || "-";
+      const y = Number(yyyymmdd.slice(0, 4));
+      const m = Number(yyyymmdd.slice(4, 6));
+      const d = Number(yyyymmdd.slice(6, 8));
+      const dt = new Date(y, m - 1, d);
+      return `${m}.${String(d).padStart(2, "0")} (${DAY_NAMES[dt.getDay()]})`;
+    }
+
+    function signedClass(val) {
+      const n = Number(val || 0);
+      if (n > 0) return "val-pos";
+      if (n < 0) return "val-neg";
+      return "val-mid";
+    }
+
+    function fmtSigned(val) {
+      const n = Number(val || 0);
+      if (n > 0) return `+${n}`;
+      return `${n}`;
+    }
+
+    function renderVolBadge(vol) {
+      const level = vol?.level || "none";
+      const count = vol?.activeCount || 0;
+      if (level === "warning") return `<span class="badge badge-vol-warning">🚨 변수 경고 (${count})</span>`;
+      if (level === "caution") return `<span class="badge badge-vol-caution">⚡ 변수 주의 (${count})</span>`;
+      return `<span class="badge badge-vol-none">안정</span>`;
+    }
+
+    function renderVolBar(vol) {
+      const level = vol?.level || "none";
+      const axes = Array.isArray(vol?.axes) ? vol.axes : [];
+      const activeAxes = axes.filter((a) => a.active);
+      if (!activeAxes.length) {
+        return `<div class="vol-bar none">✅ 6축 경주 변수 특이사항 없음</div>`;
+      }
+      const title = level === "warning" ? "🚨 변수 경고" : "⚡ 변수 주의";
+      const pills = activeAxes
+        .map((a) => `<span class="vol-pill" title="${escapeHtml(a.desc || "")}">${escapeHtml(a.id)}</span>`)
+        .join("");
+      const descs = activeAxes.map((a) => escapeHtml(a.desc || "")).filter(Boolean).join(" · ");
+      return `<div class="vol-bar ${level}"><strong>${title}</strong> ${pills} <span style="font-weight:500;">${descs}</span></div>`;
+    }
+
+    function renderRecent5(arr) {
+      if (!Array.isArray(arr) || !arr.length) return `<span class="sub-line">-</span>`;
+      return `<span class="recent-dots">${arr
+        .slice(0, 5)
+        .map((ord) => {
+          const n = Number(ord);
+          const cls = n === 1 ? "top1" : n > 0 && n <= 3 ? "top3" : "";
+          return `<span class="recent-dot ${cls}">${n > 0 && n < 90 ? n : "-"}</span>`;
+        })
+        .join("")}</span>`;
+    }
+
+    function sortRunners(runners, sortKey) {
+      const copy = [...runners];
+      if (sortKey === "tasf") return copy.sort((a, b) => (b.tasf || 0) - (a.tasf || 0) || (a.gate || 99) - (b.gate || 99));
+      if (sortKey === "fair") return copy.sort((a, b) => (b.fairWinPct || 0) - (a.fairWinPct || 0) || (a.gate || 99) - (b.gate || 99));
+      return copy.sort((a, b) => (a.gate || 99) - (b.gate || 99));
+    }
+
+    function renderRaceCard(race) {
+      const data = race.data || {};
+      const runners = Array.isArray(data.runners) ? data.runners : [];
+      const vol = data.volatility || { level: "none", activeCount: 0, axes: [] };
+      const isOpen = state.openRaceIds.has(race.race_id);
+      const sortKey = state.sortByRace[race.race_id] || "gate";
+      const sorted = sortRunners(runners, sortKey);
+
+      const top3Names = [...runners]
+        .sort((a, b) => (b.fairWinPct || 0) - (a.fairWinPct || 0) || (b.tasf || 0) - (a.tasf || 0))
+        .slice(0, 3)
+        .map((r) => `${r.gate}번 ${r.name}`)
+        .join(" · ");
+
+      const statusBadge =
+        race.status === "FINISHED"
+          ? `<span class="badge badge-finished">확정</span>`
+          : `<span class="badge badge-upcoming">예정</span>`;
+
+      let resultHtml = "";
+      if (race.result && Array.isArray(race.result.top3) && race.result.top3.length) {
+        resultHtml = `<div class="result-banner"><strong>🏆 확정 착순</strong> ${race.result.top3
+          .map(
+            (r) =>
+              `<span class="podium-chip">${r.ord}착 ${r.gate}번 ${escapeHtml(r.name)}${
+                r.winOdds ? ` (${r.winOdds}배)` : ""
+              }</span>`
+          )
+          .join("")}</div>`;
+      }
+
+      const rowsHtml = sorted
+        .map((r) => {
+          const tasfPct = Math.max(10, Math.min(100, Number(r.tasf || 0)));
+          const risk = r.risk || { level: "none", count: 0, reasons: [] };
+          const riskBadge =
+            risk.level === "warning"
+              ? `<span class="badge badge-vol-warning" title="${escapeHtml((risk.reasons || []).join(", "))}">경고(${risk.count})</span>`
+              : risk.level === "caution"
+              ? `<span class="badge badge-vol-caution" title="${escapeHtml((risk.reasons || []).join(", "))}">주의(${risk.count})</span>`
+              : `<span class="sub-line">양호</span>`;
+
+          return `
+            <tr>
+              <td><span class="gate-num">${escapeHtml(r.gate)}</span></td>
+              <td class="left">
+                <button class="horse-link" data-hrno="${escapeHtml(r.hrNo)}" data-hrname="${escapeHtml(r.name)}" type="button">${escapeHtml(r.name)}</button>
+                <span class="mini-badge style-badge">${escapeHtml(r.style || "-")}</span>
+                ${r.distChange ? `<span class="mini-badge chg-badge">거리변경</span>` : ""}
+                <div class="sub-line">기수 ${escapeHtml(r.jockey || "-")}${
+                  r.jockeyChanged ? `<span class="mini-badge chg-badge">교체</span>` : ""
+                } · ${escapeHtml(r.trainer || "-")} · R${escapeHtml(r.rating ?? 0)} · ${escapeHtml(r.weight ?? "-")}kg</div>
+              </td>
+              <td><strong>${escapeHtml(r.fairWinPct ?? "-")}%</strong><div class="sub-line">${escapeHtml(r.fairOdds ?? "-")}배</div></td>
+              <td>
+                <div class="tasf-cell">
+                  <strong>${escapeHtml(r.tasf ?? "-")}</strong>
+                  <div class="tasf-bar"><div class="tasf-fill" style="width:${tasfPct}%"></div></div>
+                </div>
+              </td>
+              <td class="${signedClass(r.pai)}">${fmtSigned(r.pai)}</td>
+              <td>${escapeHtml(r.fsi ?? "-")}</td>
+              <td class="${signedClass(r.sos)}">${fmtSigned(r.sos)}</td>
+              <td class="${signedClass(r.gpb)}">${fmtSigned(r.gpb)}</td>
+              <td>${escapeHtml(r.wbr ?? "-")}%</td>
+              <td>${escapeHtml(r.bfi || "-")}</td>
+              <td class="${signedClass(r.wis)}">${fmtSigned(r.wis)}</td>
+              <td>${escapeHtml(r.s1f ?? "-")} / ${escapeHtml(r.g3f ?? "-")}</td>
+              <td>${renderRecent5(r.recent5)}</td>
+              <td>${riskBadge}</td>
+            </tr>
+          `;
+        })
+        .join("");
+
+      return `
+        <article class="race-card ${isOpen ? "open" : ""}" data-raceid="${escapeHtml(race.race_id)}">
+          <div class="race-header" data-toggle="${escapeHtml(race.race_id)}">
+            <div class="race-left">
+              <span class="meet-badge meet-${escapeHtml(race.meet)}">${escapeHtml(MEET_LABELS[race.meet] || race.meet)} ${escapeHtml(race.rc_no)}R</span>
+              <div>
+                <div class="race-title">${escapeHtml(race.dist)}m · ${escapeHtml(race.grade || "등급미정")}</div>
+                <div class="race-meta">
+                  <span class="meta-tag">${escapeHtml(race.track_cond || "주로 미정")}</span>
+                  <span>출전 ${runners.length}두</span>
+                  ${top3Names ? `<span style="color:#64748b;">· ${escapeHtml(top3Names)}</span>` : ""}
+                </div>
+              </div>
+            </div>
+            <div class="race-right">
+              ${statusBadge}
+              ${renderVolBadge(vol)}
+              <span class="chevron">▼</span>
+            </div>
+          </div>
+
+          <div class="race-body">
+            ${resultHtml}
+            ${renderVolBar(vol)}
+            <div class="table-toolbar">
+              <span class="table-hint">마명을 누르면 경주마 백과(혈통·과거 기록)를 볼 수 있습니다.</span>
+              <div class="sort-group">
+                <button class="sort-btn ${sortKey === "gate" ? "active" : ""}" data-sort="${escapeHtml(race.race_id)}:gate" type="button">게이트순</button>
+                <button class="sort-btn ${sortKey === "tasf" ? "active" : ""}" data-sort="${escapeHtml(race.race_id)}:tasf" type="button">보정스피드순</button>
+                <button class="sort-btn ${sortKey === "fair" ? "active" : ""}" data-sort="${escapeHtml(race.race_id)}:fair" type="button">공정승률순</button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th>게이트</th>
+                    <th class="left">마명 · 각질 · 기수 · 조교사</th>
+                    <th>공정승률</th>
+                    <th>보정스피드<br>(TASF)</th>
+                    <th>전개<br>(PAI)</th>
+                    <th>막판<br>(FSI)</th>
+                    <th>편성<br>(SOS)</th>
+                    <th>게이트<br>(GPB)</th>
+                    <th>부담비<br>(WBR)</th>
+                    <th>컨디션<br>(BFI)</th>
+                    <th>조교<br>(WIS)</th>
+                    <th>초반 / 막판<br>(S1F / G3F)</th>
+                    <th>최근 5전</th>
+                    <th>리스크</th>
+                  </tr>
+                </thead>
+                <tbody>${rowsHtml}</tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+      `;
+    }
+
+    function renderDateChips() {
+      const wrap = document.getElementById("dateChips");
+      const btns = state.availableDates
+        .map(
+          (d) =>
+            `<button class="chip ${d === state.date ? "active" : ""}" data-date="${escapeHtml(d)}" type="button">${escapeHtml(
+              formatDateLabel(d)
+            )}</button>`
+        )
+        .join("");
+      wrap.innerHTML = `<span class="chip-label">경주일</span>${btns || `<span class="sub-line">수집된 일자 없음</span>`}`;
+    }
+
+    function renderSummary() {
+      document.getElementById("statDate").textContent = formatDateLabel(state.date);
+      document.getElementById("statMeet").textContent = state.meet ? `${MEET_LABELS[state.meet]} 경마장` : "전체 경마장";
+      document.getElementById("statCount").textContent = `${state.races.length}경주`;
+
+      const totalRunners = state.races.reduce((acc, r) => acc + ((r.data?.runners || []).length), 0);
+      document.getElementById("statRunners").textContent = `출전마 합계 ${totalRunners}두`;
+
+      const volCount = state.races.filter((r) => {
+        const lv = r.data?.volatility?.level;
+        return lv === "caution" || lv === "warning";
+      }).length;
+      document.getElementById("statVol").textContent = `${volCount}경주`;
+
+      const tracks = [...new Set(state.races.map((r) => r.track_cond).filter(Boolean))];
+      document.getElementById("statTrack").textContent = tracks[0] || "-";
+    }
+
+    function renderRaces() {
+      renderDateChips();
+      renderSummary();
+      const listEl = document.getElementById("raceList");
+      if (!state.races.length) {
+        listEl.innerHTML = `<div class="empty-box">선택한 조건에 해당하는 경주 데이터가 없습니다.</div>`;
+        return;
+      }
+      listEl.innerHTML = state.races.map(renderRaceCard).join("");
+    }
+
+    async function loadRaces() {
+      const statusText = document.getElementById("apiStatusText");
+      statusText.textContent = "불러오는 중...";
+      const url = new URL(`${API_BASE}/api/races`);
+      if (state.date) url.searchParams.set("date", state.date);
+      if (state.meet) url.searchParams.set("meet", state.meet);
+
+      try {
+        const res = await fetch(url.toString(), { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        state.availableDates = json.available_dates || [];
+        state.date = json.rc_date || state.availableDates[0] || "";
+        state.races = json.races || [];
+        if (state.races.length && state.openRaceIds.size === 0) {
+          state.openRaceIds.add(state.races[0].race_id);
+        }
+        statusText.textContent = `연결됨 · ${state.races.length}경주`;
+        renderRaces();
+      } catch (err) {
+        statusText.textContent = "연결 오류";
+        document.getElementById("raceList").innerHTML = `<div class="empty-box">API 연결에 실패했습니다: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async function searchHorses(q) {
+      const box = document.getElementById("horseResults");
+      box.innerHTML = `<div class="empty-box" style="grid-column:1/-1;">검색 중...</div>`;
+      try {
+        const url = new URL(`${API_BASE}/api/horses`);
+        if (q) url.searchParams.set("q", q);
+        const res = await fetch(url.toString(), { cache: "no-store" });
+        const json = await res.json();
+        const horses = json.horses || [];
+        if (!horses.length) {
+          box.innerHTML = `<div class="empty-box" style="grid-column:1/-1;">아직 누적된 경주마 백과 데이터가 없습니다. 일요일 성적 수집(<code>results</code> 모드)이 돌면 자동으로 쌓입니다.</div>`;
+          return;
+        }
+        box.innerHTML = horses
+          .map(
+            (h) => `
+            <div class="horse-card" data-hrno="${escapeHtml(h.hr_no)}" data-hrname="${escapeHtml(h.hr_name)}">
+              <div style="font-size:15px;font-weight:800;">${escapeHtml(h.hr_name)} <span class="sub-line">(${escapeHtml(h.hr_no)})</span></div>
+              <div class="sub-line" style="margin-top:4px;">${escapeHtml(h.origin || "-")} · ${escapeHtml(h.sex || "-")} · ${escapeHtml(h.age ?? "-")}세 · 조교사 ${escapeHtml(h.trainer || "-")}</div>
+              <div class="sub-line" style="margin-top:4px;">부마 ${escapeHtml(h.sire || "-")} / 모마 ${escapeHtml(h.dam || "-")} · 최고 TASF <strong>${escapeHtml(h.best_tasf ?? "-")}</strong></div>
+            </div>
+          `
+          )
+          .join("");
+      } catch (err) {
+        box.innerHTML = `<div class="empty-box" style="grid-column:1/-1;">검색 실패: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    async function openHorseModal(hrNo, fallbackName) {
+      const modal = document.getElementById("horseModal");
+      const titleEl = document.getElementById("modalHorseTitle");
+      const bodyEl = document.getElementById("modalHorseBody");
+      titleEl.textContent = `${fallbackName || "경주마"} (${hrNo})`;
+      bodyEl.innerHTML = `<div class="empty-box">과거 기록을 불러오는 중...</div>`;
+      modal.classList.add("open");
+
+      try {
+        const res = await fetch(`${API_BASE}/api/horse/${encodeURIComponent(hrNo)}`, { cache: "no-store" });
+        if (res.status === 404) {
+          bodyEl.innerHTML = `<div class="empty-box">아직 이 마필의 종료 경주 기록이 D1에 누적되지 않았습니다. 경주 종료 후 <code>results</code> 모드가 실행되면 자동으로 채워집니다.</div>`;
+          return;
+        }
+        const json = await res.json();
+        const h = json.horse || {};
+        const runs = json.runs || [];
+        titleEl.textContent = `${h.hr_name || fallbackName} (${hrNo})`;
+        const runRows = runs
+          .map(
+            (r) => `
+            <tr>
+              <td>${escapeHtml(formatDateLabel(r.rc_date))}</td>
+              <td>${escapeHtml(MEET_LABELS[r.meet] || r.meet)} ${escapeHtml(r.rc_no)}R</td>
+              <td>${escapeHtml(r.dist)}m</td>
+              <td><strong>${escapeHtml(r.ord)}착</strong></td>
+              <td>${escapeHtml(r.rc_time ?? "-")}초</td>
+              <td>${escapeHtml(r.s1f ?? "-")} / ${escapeHtml(r.g3f ?? "-")}</td>
+              <td>${escapeHtml(r.jockey || "-")}</td>
+              <td>${escapeHtml(r.speed_rating ?? "-")}</td>
+            </tr>
+          `
+          )
+          .join("");
+
+        bodyEl.innerHTML = `
+          <div style="margin-bottom:12px;font-size:13px;color:#475569;">
+            산지: <strong>${escapeHtml(h.origin || "-")}</strong> · 성별/연령: <strong>${escapeHtml(h.sex || "-")} / ${escapeHtml(h.age ?? "-")}세</strong> · 조교사: <strong>${escapeHtml(h.trainer || "-")}</strong><br/>
+            부마: <strong>${escapeHtml(h.sire || "-")}</strong> · 모마: <strong>${escapeHtml(h.dam || "-")}</strong> · 최고 스피드: <strong>${escapeHtml(h.best_tasf ?? "-")}</strong>
+          </div>
+          ${
+            runs.length
+              ? `<div class="table-scroll"><table style="min-width:560px;"><thead><tr><th>일자</th><th>경주</th><th>거리</th><th>착순</th><th>기록</th><th>S1F/G3F</th><th>기수</th><th>스피드</th></tr></thead><tbody>${runRows}</tbody></table></div>`
+              : `<div class="empty-box">누적된 과거 경주 기록이 없습니다.</div>`
+          }
+        `;
+      } catch (err) {
+        bodyEl.innerHTML = `<div class="empty-box">조회 실패: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    // Event delegation
+    document.addEventListener("click", (e) => {
+      const navBtn = e.target.closest(".nav-tab");
+      if (navBtn) {
+        document.querySelectorAll(".nav-tab").forEach((b) => b.classList.remove("active"));
+        navBtn.classList.add("active");
+        const view = navBtn.dataset.view;
+        document.getElementById("viewRaces").style.display = view === "races" ? "" : "none";
+        document.getElementById("viewHorses").style.display = view === "horses" ? "" : "none";
+        if (view === "horses") searchHorses(document.getElementById("horseQuery").value.trim());
+        return;
+      }
+
+      const dateBtn = e.target.closest("[data-date]");
+      if (dateBtn) {
+        state.date = dateBtn.dataset.date;
+        state.openRaceIds.clear();
+        loadRaces();
+        return;
+      }
+
+      const meetBtn = e.target.closest("[data-meet]");
+      if (meetBtn) {
+        document.querySelectorAll("[data-meet]").forEach((b) => b.classList.remove("active"));
+        meetBtn.classList.add("active");
+        state.meet = meetBtn.dataset.meet;
+        state.openRaceIds.clear();
+        loadRaces();
+        return;
+      }
+
+      const horseBtn = e.target.closest("[data-hrno]");
+      if (horseBtn) {
+        e.stopPropagation();
+        openHorseModal(horseBtn.dataset.hrno, horseBtn.dataset.hrname);
+        return;
+      }
+
+      const sortBtn = e.target.closest("[data-sort]");
+      if (sortBtn) {
+        e.stopPropagation();
+        const [raceId, key] = sortBtn.dataset.sort.split(":");
+        state.sortByRace[raceId] = key;
+        renderRaces();
+        return;
+      }
+
+      const toggleEl = e.target.closest("[data-toggle]");
+      if (toggleEl) {
+        const id = toggleEl.dataset.toggle;
+        if (state.openRaceIds.has(id)) state.openRaceIds.delete(id);
+        else state.openRaceIds.add(id);
+        renderRaces();
+        return;
+      }
+
+      if (e.target.id === "btnCloseModal" || e.target.id === "horseModal") {
+        document.getElementById("horseModal").classList.remove("open");
+      }
+    });
+
+    document.getElementById("btnRefresh").addEventListener("click", loadRaces);
+    document.getElementById("horseSearchForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      searchHorses(document.getElementById("horseQuery").value.trim());
+    });
+
+    loadRaces();
+  </script>
+</body>
+</html>
