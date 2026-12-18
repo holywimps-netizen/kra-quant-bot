@@ -1210,6 +1210,12 @@
       quizAnswered: null,
     };
 
+    function normVolLevel(lv) {
+      if (lv === "warning") return "warning";
+      if (lv === "caution" || lv === "watch") return "caution";
+      return "none";
+    }
+
     function esc(v) {
       return String(v ?? "")
         .replace(/&/g, "&amp;")
@@ -1244,7 +1250,7 @@
 
     function condCls(level, label) {
       if (level === "good" || /상승/.test(label || "")) return "cond-good";
-      if (level === "bad" || /피로|과열|휴양/.test(label || "")) return "cond-bad";
+      if (level === "bad" || level === "warn" || /피로|과열|휴양/.test(label || "")) return "cond-bad";
       return "cond-mid";
     }
 
@@ -1343,9 +1349,9 @@
       const runners = data.runners || [];
       const vol = data.volatility || { level: "none", activeCount: 0 };
       const volLabel =
-        vol.level === "warning"
+        normVolLevel(vol.level) === "warning"
           ? `🚨 변수 경고`
-          : vol.level === "caution"
+          : normVolLevel(vol.level) === "caution"
           ? `⚡ 변수 주의`
           : `✅ 변수 안정`;
 
@@ -1364,7 +1370,7 @@
             </div>
           </div>
           <div class="race-banner-right">
-            <span class="vol-chip ${esc(vol.level || "none")}">${volLabel}</span>
+            <span class="vol-chip ${esc(normVolLevel(vol.level))}">${volLabel}</span>
             <a class="link-down" href="#diagPanelArea">하단 리포트 ↓</a>
           </div>
         </div>
@@ -1403,10 +1409,10 @@
 
     function renderRunnerDetailContent(race, r, isMobile) {
       const risk = r.risk || { level: "none", count: 0, reasons: [] };
-      const riskStripCls = risk.level === "warning" ? "rose" : risk.level === "caution" ? "amber" : "green";
+      const riskStripCls = normVolLevel(risk.level) === "warning" ? "rose" : normVolLevel(risk.level) === "caution" ? "amber" : "green";
       const riskStripText =
         risk.count > 0
-          ? `⚠️ 개별 변수 ${risk.level === "warning" ? "경고" : "주의"} (${risk.count}/6축): ${(risk.reasons || []).join(" · ")}`
+          ? `⚠️ 개별 변수 ${normVolLevel(risk.level) === "warning" ? "경고" : "주의"} (${risk.count}/6축): ${(risk.reasons || []).join(" · ")}`
           : `✓ 개별 변수 안정 (0/6축): 뚜렷한 중첩 리스크가 없는 안정 구간입니다.`;
 
       const fsiCls = Number(r.fsi) >= 102 ? "num-purple" : Number(r.fsi) < 97 ? "num-red" : "num-dark";
@@ -1575,9 +1581,9 @@
                     ${rank ? `<span class="rank-pill">${rank}</span>` : ""}
                   </div>
                   ${
-                    risk.level === "warning"
+                    normVolLevel(risk.level) === "warning"
                       ? `<div><span class="risk-pill risk-warning">경고(${risk.count})</span></div>`
-                      : risk.level === "caution"
+                      : normVolLevel(risk.level) === "caution"
                       ? `<div><span class="risk-pill risk-caution">주의(${risk.count})</span></div>`
                       : ""
                   }
@@ -1658,9 +1664,9 @@
                   </div>
                   <div class="m-card-right">
                     ${
-                      risk.level === "warning"
+                      normVolLevel(risk.level) === "warning"
                         ? `<span class="risk-pill risk-warning" style="margin-top:0;">경고(${risk.count})</span>`
-                        : risk.level === "caution"
+                        : normVolLevel(risk.level) === "caution"
                         ? `<span class="risk-pill risk-caution" style="margin-top:0;">주의(${risk.count})</span>`
                         : ""
                     }
@@ -1689,23 +1695,23 @@
       const vol = data.volatility || { level: "none", activeCount: 0, axes: [] };
       const axes = Array.isArray(vol.axes) ? vol.axes : [];
       const diagTitle =
-        vol.level === "warning"
+        normVolLevel(vol.level) === "warning"
           ? `🚨 변수 경고 경주 (${vol.activeCount}/6축 중첩)`
-          : vol.level === "caution"
+          : normVolLevel(vol.level) === "caution"
           ? `⚡ 변수 주의 경주 (${vol.activeCount}/6축 중첩)`
           : `✅ 안정 경주 (${vol.activeCount}/6축)`;
 
-      const warnHorses = rawRunners.filter((r) => r.risk?.level === "warning").map((r) => `${r.gate}번 ${r.name}(${r.risk.count})`);
-      const cautHorses = rawRunners.filter((r) => r.risk?.level === "caution").map((r) => `${r.gate}번 ${r.name}(${r.risk.count})`);
+      const warnHorses = rawRunners.filter((r) => normVolLevel(r.risk?.level) === "warning").map((r) => `${r.gate}번 ${r.name}(${r.risk.count})`);
+      const cautHorses = rawRunners.filter((r) => normVolLevel(r.risk?.level) === "caution").map((r) => `${r.gate}번 ${r.name}(${r.risk.count})`);
 
       diagArea.innerHTML = `
-        <div class="diag-panel ${esc(vol.level || "none")}">
+        <div class="diag-panel ${esc(normVolLevel(vol.level))}">
           <div class="diag-head">
             <div>
               <span class="diag-title">${esc(MEET_NAMES[race.meet] || race.meet)} ${esc(race.rc_no)}경주 종합 변수 진단</span>
               <span class="diag-sub">2~3축 주의 · 4축↑ 경고</span>
             </div>
-            <span class="diag-badge ${esc(vol.level || "none")}">${diagTitle}</span>
+            <span class="diag-badge ${esc(normVolLevel(vol.level))}">${diagTitle}</span>
           </div>
           <div class="axes-grid">
             ${axes
@@ -1908,7 +1914,7 @@
       const totalRaces = state.allRacesForDate.length;
       const finishedRaces = state.allRacesForDate.filter((r) => r.status === "FINISHED").length;
       const totalRunners = state.allRacesForDate.reduce((s, r) => s + (r.data?.runners || []).length, 0);
-      const volRaces = state.allRacesForDate.filter((r) => ["caution", "warning"].includes(r.data?.volatility?.level)).length;
+      const volRaces = state.allRacesForDate.filter((r) => ["caution", "warning"].includes(normVolLevel(r.data?.volatility?.level))).length;
 
       document.getElementById("verifyKpis").innerHTML = `
         <div class="card kpi-card"><div class="kpi-lbl">현재 일자 수집 경주</div><div class="kpi-val">${totalRaces}경주</div><div style="font-size:11.5px;color:var(--emerald);margin-top:2px;">공공데이터 자동 연동</div></div>
