@@ -73,6 +73,26 @@ def parse_race_time(val: Any) -> Optional[float]:
     return safe_float(s)
 
 
+def extract_first_float(row: Dict[str, Any], keys: List[str]) -> Optional[float]:
+    for k in keys:
+        val = safe_float(row.get(k))
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+def parse_horse_weight(val: Any) -> Optional[float]:
+    """마체중 '485(+2)' 또는 '485' 문자열에서 순수 마체중(float)만 추출합니다."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    base_str = s.split("(")[0].strip()
+    w = safe_float(base_str)
+    return w if (w is not None and w >= 250.0) else None
+
+
 def calc_fair_probs(win_odds: List[Optional[float]], power: float = 1.15) -> List[float]:
     """단승 배당률 목록에서 마진 제거 + Favorite-Longshot Bias 보정 공정 승률(합계 1.0)을 산출합니다."""
     raw_implied: List[float] = []
@@ -315,15 +335,76 @@ def build_race_payload(
         prev_jockey = str(past[0].get("jockey") or "").strip() if past else ""
         jockey_changed = bool(prev_jockey and cur_jockey and prev_jockey != cur_jockey)
 
-        s1f_vals = [safe_float(x.get("s1f")) for x in past if safe_float(x.get("s1f")) is not None]
-        g3f_vals = [safe_float(x.get("g3f")) for x in past if safe_float(x.get("g3f")) is not None]
+        gate_num = safe_int(r.get("chulNo"), idx + 1)
+        s1f_vals = [safe_float(x.get("s1f")) for x in past if safe_float(x.get("s1f")) is not None and (safe_float(x.get("s1f")) or 0) > 5.0]
+        g3f_vals = [safe_float(x.get("g3f")) for x in past if safe_float(x.get("g3f")) is not None and (safe_float(x.get("g3f")) or 0) > 20.0]
         avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else 13.8
         avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else 38.5
-        style = "선행" if avg_s1f <= 13.5 else ("선입" if avg_s1f <= 14.0 else "추입")
+        style = "선행" if avg_s1f <= 13.6 else ("선입" if avg_s1f <= 14.1 else "추입")
         fsi = round((38.5 / max(avg_g3f, 33.0)) * 100.0, 1)
 
+        # ④ 직전편성(SOS): 직전 착순 대비 스피드 괴리 + 레이팅 보정
+        sos = 0.0
+        if past and valid_speeds:
+            last_ord = safe_int(past[0].get("ord"), 5)
+            last_spd = valid_speeds[0]
+            # 상위 착순인데 스피드가 낮으면 약편성 거품(-), 중하위 착순인데 스피드가 높으면 강편성(+)
+            expected_spd = 96.0 - (min(last_ord, 10) - 1) * 1.8
+            sos = round(max(-6.0, min(6.5, (last_spd - expected_spd) * 0.45)), 1)
+
+        # ⑤ 게이트·주로(GPB): 거리·게이트·각질 조합 유불리
+        if dist <= 1200:
+            if gate_num <= 4:
+                gpb = 2.4 if style == "선행" else 1.2
+            elif gate_num >= 9:
+                gpb = -3.2 if style == "선행" else -1.4
+            else:
+                gpb = 0.2
+        else:
+            if gate_num <= 4:
+                gpb = 1.8 if style in ("선행", "선입") else 0.8
+            elif gate_num >= 10:
+                gpb = -2.8 if style == "선행" else -0.6
+            else:
+                gpb = 0.0
+        if track_moisture >= 12 and style == "선행" and gate_num <= 5:
+            gpb = round(gpb + 1.2, 1)
+
+        # ⑦ 컨디션주기(BFI): 출주 간격 + 최근 스피드 추이 기반
+        bfi = "보합세"
+        bfi_level = "mid"
+        days_since = None
+        if past and past[0].get("rc_date"):
+            try:
+                cur_d = dt.datetime.strptime(rc_date, "%Y%m%d").date()
+                prev_d = dt.datetime.strptime(str(past[0]["rc_date"]), "%Y%m%d").date()
+                days_since = (cur_d - prev_d).days
+            except ValueError:
+                days_since = None
+
+        if days_since is not None:
+            if days_since >= 65:
+                bfi, bfi_level = "휴양복귀", "warn"
+            elif days_since <= 21 and valid_speeds and valid_speeds[0] >= max(valid_speeds):
+                bfi, bfi_level = "피로반동", "warn"
+            elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 2.5 and 24 <= days_since <= 56:
+                bfi, bfi_level = "상승피크", "good"
+            elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 1.0:
+                bfi, bfi_level = "상승세", "good"
+            elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) <= -3.0:
+                bfi, bfi_level = "피로누적", "warn"
+            elif days_since <= 18:
+                bfi, bfi_level = "과열주의", "warn"
+
+        # ⑧ 조교·컨디션 모멘텀(WIS): 최근 2전 스피드 상승률 + 출주 리듬 기반
+        wis = 0
+        if len(valid_speeds) >= 2:
+            wis = int(round(max(-25, min(40, (valid_speeds[0] - valid_speeds[1]) * 4.5))))
+        elif bfi_level == "warn":
+            wis = -10
+
         runner_obj = {
-            "gate": safe_int(r.get("chulNo"), idx + 1),
+            "gate": gate_num,
             "hrNo": hr_no,
             "name": str(r.get("hrName") or ""),
             "style": style,
@@ -336,12 +417,12 @@ def build_race_payload(
             "tasf": tasf,
             "pai": 0.0,
             "fsi": fsi,
-            "sos": 0.0,
-            "gpb": 0.0,
+            "sos": sos,
+            "gpb": gpb,
             "wbr": wbr,
-            "bfi": "보합세",
-            "bfiLevel": "mid",
-            "wis": 0,
+            "bfi": bfi,
+            "bfiLevel": bfi_level,
+            "wis": wis,
             "s1f": avg_s1f,
             "g3f": avg_g3f,
             "distChange": dist_change,
@@ -352,11 +433,13 @@ def build_race_payload(
     front_count = sum(1 for x in scored if x["style"] == "선행")
     for x in scored:
         if front_count >= 4:
-            x["pai"] = -5.5 if x["style"] == "선행" else (6.0 if x["style"] == "추입" else 2.0)
+            x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1) if x["style"] == "선행" else (5.5 if x["style"] == "추입" else 1.8)
+        elif front_count == 3:
+            x["pai"] = -4.2 if x["style"] == "선행" else (3.5 if x["style"] == "추입" else 1.0)
         elif front_count <= 1:
             x["pai"] = 5.0 if x["style"] == "선행" else (-2.5 if x["style"] == "추입" else 1.0)
         else:
-            x["pai"] = 0.5
+            x["pai"] = 1.5 if x["style"] == "선행" else (0.5 if x["style"] == "선입" else -0.8)
         x["risk"] = eval_horse_6axes(x)
 
     raw_odds = [r.get("winOdds") for r in runners]
@@ -437,11 +520,11 @@ def collect_results(
             "dist": dist,
             "ord": ord_num,
             "rc_time": rc_time,
-            "s1f": safe_float(row.get("s1f")),
-            "g3f": safe_float(row.get("g3f")),
-            "g1f": safe_float(row.get("g1f")),
+            "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
+            "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+            "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
             "wg_budam": safe_float(row.get("wgBudam")),
-            "wg_hr": safe_float(row.get("wgHr")),
+            "wg_hr": parse_horse_weight(row.get("wgHr")),
             "track_cond": str(row.get("track") or ""),
             "jockey": str(row.get("jkName") or ""),
             "trainer": str(row.get("trName") or ""),
