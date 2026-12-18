@@ -506,10 +506,57 @@ def collect_results(
     return race_updates, runs, list(horses_map.values())
 
 
+
+def get_backfill_dates(weeks: int = 8) -> List[str]:
+    """오늘 이전 최근 N주간의 금·토·일 경주일 목록(오래된 순)을 반환합니다."""
+    now = dt.datetime.now(KST).date()
+    start = now - dt.timedelta(days=max(1, weeks) * 7)
+    dates: List[str] = []
+    cur = start
+    while cur < now:
+        if cur.weekday() in (4, 5, 6):  # 금(4), 토(5), 일(6)
+            dates.append(cur.strftime("%Y%m%d"))
+        cur += dt.timedelta(days=1)
+    return dates
+
+
+def run_backfill(weeks: int, service_key: str, worker_url: str, admin_key: str) -> None:
+    """최근 N주 과거 성적을 일자별로 horse_runs/horses에 적재합니다 (weekly_races는 건드리지 않음)."""
+    dates = get_backfill_dates(weeks)
+    total_runs = 0
+    total_horses = 0
+    print(f"[BACKFILL] 최근 {weeks}주 ({len(dates)}일) 과거 경주 성적 적재 시작: {dates[0]} ~ {dates[-1]}")
+
+    for idx, rc_date in enumerate(dates, start=1):
+        day_runs: List[Dict[str, Any]] = []
+        day_horses: Dict[str, Dict[str, Any]] = {}
+        for meet in (1, 2, 3):
+            try:
+                _, runs, horses = collect_results(rc_date, meet, service_key, worker_url, admin_key)
+                day_runs.extend(runs)
+                for h in horses:
+                    day_horses[h["hr_no"]] = h
+            except Exception as exc:
+                print(f"[BACKFILL WARN] date={rc_date} meet={meet} 건너뜀: {exc}")
+            time.sleep(0.15)
+
+        if not day_runs:
+            print(f"[BACKFILL {idx}/{len(dates)}] {rc_date}: 경주 기록 없음")
+            continue
+
+        res = push_sync_to_worker(worker_url, admin_key, [], list(day_horses.values()), day_runs)
+        total_runs += len(day_runs)
+        total_horses += len(day_horses)
+        print(f"[BACKFILL {idx}/{len(dates)}] {rc_date} 저장 완료: runs={len(day_runs)}, horses={len(day_horses)}, calls={res.get('calls')}")
+
+    print(f"[BACKFILL DONE] 누적 저장 합계: runs={total_runs}, horses_updates={total_horses}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="KRA 한국 경마 퀀트 수집·동기화 스크립트")
-    parser.add_argument("--mode", choices=["full", "patch", "results"], default="patch")
+    parser.add_argument("--mode", choices=["full", "patch", "results", "backfill"], default="patch")
     parser.add_argument("--rc-date", dest="rc_date", default=None, help="YYYYMMDD 수동 지정")
+    parser.add_argument("--weeks", type=int, default=8, help="backfill 시 과거 수집 주수 (기본 8주)")
     args = parser.parse_args()
 
     service_key = get_clean_service_key()
@@ -517,6 +564,11 @@ def main() -> int:
     admin_key = os.environ.get("KRA_ADMIN_KEY", "").strip()
     if not worker_url or not admin_key:
         raise RuntimeError("환경변수 KRA_WORKER_URL 및 KRA_ADMIN_KEY가 필요합니다.")
+
+    if args.mode == "backfill":
+        run_backfill(args.weeks, service_key, worker_url, admin_key)
+        print("[BACKFILL] 과거 성적 적재 완료 -> 이번 주말 출마표(full) 8대 지표를 자동 재계산합니다.")
+        args.mode = "full"
 
     target_dates = get_target_dates(args.mode, args.rc_date)
     all_races: List[Dict[str, Any]] = []
