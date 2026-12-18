@@ -15,6 +15,7 @@ import datetime as dt
 import math
 import os
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
@@ -85,7 +86,24 @@ def calc_fair_probs(win_odds: List[Optional[float]], power: float = 1.15) -> Lis
     return [round(p / total, 4) for p in raw_implied]
 
 
-def fetch_kra_api(url: str, rc_date: str, meet: int, service_key: str) -> List[Dict[str, Any]]:
+_USE_WORKER_PROXY = False
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Connection": "close",
+}
+
+
+def fetch_kra_api(
+    url: str,
+    rc_date: str,
+    meet: int,
+    service_key: str,
+    worker_url: str = "",
+    admin_key: str = "",
+) -> List[Dict[str, Any]]:
+    global _USE_WORKER_PROXY
     params = {
         "serviceKey": service_key,
         "rc_date": rc_date,
@@ -94,9 +112,50 @@ def fetch_kra_api(url: str, rc_date: str, meet: int, service_key: str) -> List[D
         "numOfRows": "300",
         "_type": "json",
     }
-    resp = requests.get(url, params=params, timeout=20)
-    resp.raise_for_status()
-    items = resp.json().get("response", {}).get("body", {}).get("items", {})
+
+    resp = None
+    if not _USE_WORKER_PROXY:
+        last_err = None
+        for attempt in range(2):
+            try:
+                resp = requests.get(url, params=params, headers=BROWSER_HEADERS, timeout=15)
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                last_err = exc
+                print(f"[WARN] 직접 호출 실패 ({attempt + 1}/2) date={rc_date} meet={meet}: {exc}")
+                time.sleep(1.5)
+        if resp is None:
+            if worker_url and admin_key:
+                print("[INFO] GitHub Actions 직접 접속 차단 감지 -> Cloudflare Worker 프록시 경유로 자동 전환합니다.")
+                _USE_WORKER_PROXY = True
+            else:
+                raise last_err
+
+    if _USE_WORKER_PROXY:
+        proxy_endpoint = f"{worker_url.rstrip('/')}/api/admin/kra-proxy"
+        resp = requests.post(
+            proxy_endpoint,
+            headers={"X-Admin-Key": admin_key, "Content-Type": "application/json"},
+            json={"url": url, "params": params},
+            timeout=25,
+        )
+
+    if resp.status_code != 200:
+        preview = (resp.text or "")[:300].replace("\n", " ")
+        raise RuntimeError(f"KRA API HTTP {resp.status_code} (date={rc_date}, meet={meet}): {preview}")
+
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        preview = (resp.text or "")[:300].replace("\n", " ")
+        raise RuntimeError(f"KRA API JSON 파싱 실패 (date={rc_date}, meet={meet}): {preview}") from exc
+
+    header = data.get("response", {}).get("header", {})
+    result_code = str(header.get("resultCode") or "")
+    if result_code and result_code not in ("00", "0"):
+        raise RuntimeError(f"KRA API 오류코드 {result_code}: {header.get('resultMsg')}")
+
+    items = data.get("response", {}).get("body", {}).get("items", {})
     if not items:
         return []
     item_list = items.get("item", [])
@@ -344,7 +403,7 @@ def build_race_payload(
 
 
 def collect_results(
-    rc_date: str, meet: int, service_key: str
+    rc_date: str, meet: int, service_key: str, worker_url: str = "", admin_key: str = ""
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     경주별상세성적표(15089492)를 수집해:
@@ -353,7 +412,7 @@ def collect_results(
     3) horses 마필 백과 업서트 목록
     을 함께 생성합니다.
     """
-    rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key)
+    rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
     runs: List[Dict[str, Any]] = []
     horses_map: Dict[str, Dict[str, Any]] = {}
     race_groups: Dict[int, List[Dict[str, Any]]] = {}
@@ -467,13 +526,13 @@ def main() -> int:
     for rc_date in target_dates:
         for meet in (1, 2, 3):
             if args.mode == "results":
-                race_updates, runs, horses = collect_results(rc_date, meet, service_key)
+                race_updates, runs, horses = collect_results(rc_date, meet, service_key, worker_url, admin_key)
                 all_races.extend(race_updates)
                 all_horse_runs.extend(runs)
                 all_horses.extend(horses)
                 continue
 
-            entries = fetch_kra_api(KRA_ENTRY_SHEET_URL, rc_date, meet, service_key)
+            entries = fetch_kra_api(KRA_ENTRY_SHEET_URL, rc_date, meet, service_key, worker_url, admin_key)
             if not entries:
                 continue
 
