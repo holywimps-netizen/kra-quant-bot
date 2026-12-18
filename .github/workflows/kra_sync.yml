@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '실행 모드 (full | patch | results)'
+        description: '실행 모드 (full | patch | results | backfill)'
         required: true
         default: 'full'
         type: choice
@@ -20,10 +20,16 @@ on:
           - full
           - patch
           - results
+          - backfill
       rc_date:
         description: '특정 경주일자 수동 지정 (YYYYMMDD, 비워두면 자동 판별)'
         required: false
         default: ''
+        type: string
+      weeks:
+        description: 'backfill 모드 전용: 과거 몇 주치 성적을 채울지 (기본 8)'
+        required: false
+        default: '8'
         type: string
 
 concurrency:
@@ -33,7 +39,7 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -56,6 +62,7 @@ jobs:
           KRA_ADMIN_KEY: ${{ secrets.KRA_ADMIN_KEY }}
           INPUT_MODE: ${{ github.event.inputs.mode }}
           INPUT_RC_DATE: ${{ github.event.inputs.rc_date }}
+          INPUT_WEEKS: ${{ github.event.inputs.weeks }}
           CRON_EXPR: ${{ github.event.schedule }}
         run: |
           MODE="${INPUT_MODE}"
@@ -69,7 +76,10 @@ jobs:
             fi
           fi
           echo "Running KRA collector in mode: ${MODE}"
-          if [ -n "$INPUT_RC_DATE" ]; then
+          if [ "$MODE" = "backfill" ]; then
+            WEEKS="${INPUT_WEEKS:-8}"
+            python kra_quant_collector.py --mode backfill --weeks "$WEEKS"
+          elif [ -n "$INPUT_RC_DATE" ]; then
             python kra_quant_collector.py --mode "$MODE" --rc-date "$INPUT_RC_DATE"
           else
             python kra_quant_collector.py --mode "$MODE"
