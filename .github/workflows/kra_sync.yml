@@ -1,0 +1,76 @@
+name: KRA Quant Sync
+
+on:
+  schedule:
+    # 1) 목·금 19:00 KST (UTC 10:00) — 금·토·일 확정 출마표 전체 수집
+    - cron: '0 10 * * 4,5'
+    # 2) 금·토·일 10:30~17:30 KST (UTC 01:30~08:30) 매시간 — 출전취소·기수변경·주로상태 당일 패치
+    - cron: '30 1-8 * * 5,6,0'
+    # 3) 일요일 21:00 KST (UTC 12:00) — 금·토·일 3일치 확정 성적 및 경주마 백과 누적
+    - cron: '0 12 * * 0'
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '실행 모드 (full | patch | results)'
+        required: true
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - patch
+          - results
+      rc_date:
+        description: '특정 경주일자 수동 지정 (YYYYMMDD, 비워두면 자동 판별)'
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: kra-quant-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests
+
+      - name: Run KRA collector
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+          KRA_WORKER_URL: ${{ secrets.KRA_WORKER_URL }}
+          KRA_ADMIN_KEY: ${{ secrets.KRA_ADMIN_KEY }}
+          INPUT_MODE: ${{ github.event.inputs.mode }}
+          INPUT_RC_DATE: ${{ github.event.inputs.rc_date }}
+          CRON_EXPR: ${{ github.event.schedule }}
+        run: |
+          MODE="${INPUT_MODE}"
+          if [ -z "$MODE" ]; then
+            if [ "$CRON_EXPR" = "0 10 * * 4,5" ]; then
+              MODE="full"
+            elif [ "$CRON_EXPR" = "0 12 * * 0" ]; then
+              MODE="results"
+            else
+              MODE="patch"
+            fi
+          fi
+          echo "Running KRA collector in mode: ${MODE}"
+          if [ -n "$INPUT_RC_DATE" ]; then
+            python kra_quant_collector.py --mode "$MODE" --rc-date "$INPUT_RC_DATE"
+          else
+            python kra_quant_collector.py --mode "$MODE"
+          fi
