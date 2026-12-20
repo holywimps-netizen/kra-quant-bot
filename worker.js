@@ -1,564 +1,509 @@
-#!/usr/bin/env python3
-"""
-KRA 한국 경마 퀀트 수집·계산기 (kra_quant_collector.py - v2.1 버그 수정본)
+/**
+ * KRA 한국 경마 퀀트 API Worker (worker.js - v2.1 버그 수정본)
+ *
+ * [수정·보완 반영]
+ * 1. 순수 URL 기반 Edge Cache 키 + 브라우저 no-store 분리 + sync 시 능동 cache.delete
+ * 2. /api/admin/sync:
+ *    - weekly_races: results 모드 부분 업데이트 시 기존 race_json/dist/grade 보존 + status/result_json 갱신
+ *    - horses: 빈 {}로 기존 profile_json 덮어쓰기 방지 + origin/sex/age/sire/dam 업데이트 추가
+ *    - D1 무료 플랜 요청당 50쿼리 제한 방어 (수집기에서 35건씩 HTTP 청킹 전송)
+ * 3. /api/admin/batch-history: 80두 IN 청킹 일괄 조회
+ * 4. /api/horses & /api/horse/:hrNo: 경주마 누적 백과 API
+ * 5. Cloudflare Pages 정적 프론트엔드 연동용 CORS 완비
+ */
 
-[5대 버그 수정 반영]
-1. D1 무료 플랜 'Worker 1회 호출당 50쿼리 제한' 방어: push_sync_to_worker에서 35건씩 HTTP 청킹 전송
-2. --mode results: 금·토·일 3일치 성적 일괄 수집 + weekly_races.status='FINISHED' & result_json 동시 갱신
-3. 기수 교체 실제 판정: 직전 경주 기수(past[0]['jockey'])와 현재 기수 비교(jockeyChanged)
-4. 주파기록(rcTime) '1:13.4'(분:초) / '73.4'(초) 양쪽 자동 파싱 + 산지(prdCty/birthPlace) 필드 보정
-5. 공공데이터포털 serviceKey 이중 인코딩 자동 방어(unquote) + 8대 지표·6축 변수 산출
-"""
+const D1_BATCH_CHUNK_SIZE = 40;
+const SQL_IN_CHUNK_SIZE = 80;
 
-import argparse
-import datetime as dt
-import math
-import os
-import sys
-import time
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const allowedOrigin = env.ALLOWED_ORIGIN || "*";
 
-import requests
+    if (method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: buildCorsHeaders(allowedOrigin) });
+    }
 
-# 공공데이터포털 한국마사회 Open API 엔드포인트
-KRA_ENTRY_SHEET_URL = "https://apis.data.go.kr/B551015/API26_2/entrySheet_2"        # 출전표 상세정보(15058677)
-KRA_RACE_RESULT_URL = "https://apis.data.go.kr/B551015/API214_1/RaceDetailResult_1"  # 경주별상세성적표(15089492)
+    try {
+      if (method === "GET") {
+        if (url.pathname === "/api/health") {
+          return jsonResponse({ ok: true, service: "kra-quant-api", ts: Date.now() }, 200, allowedOrigin);
+        }
+        if (url.pathname === "/api/races") {
+          return handleGetRaces(url, env, ctx, allowedOrigin);
+        }
+        if (url.pathname.startsWith("/api/race/")) {
+          const raceId = decodeURIComponent(url.pathname.slice("/api/race/".length)).trim();
+          if (!raceId) return jsonResponse({ error: "race_id is required" }, 400, allowedOrigin);
+          return handleGetRaceDetail(url, raceId, env, ctx, allowedOrigin);
+        }
+        if (url.pathname === "/api/horses") {
+          return handleSearchHorses(url, env, ctx, allowedOrigin);
+        }
+        if (url.pathname.startsWith("/api/horse/")) {
+          const hrNo = decodeURIComponent(url.pathname.slice("/api/horse/".length)).trim();
+          if (!hrNo) return jsonResponse({ error: "hr_no is required" }, 400, allowedOrigin);
+          return handleGetHorseDetail(url, hrNo, env, ctx, allowedOrigin);
+        }
+        return jsonResponse({ error: "Not Found" }, 404, allowedOrigin);
+      }
 
-KST = dt.timezone(dt.timedelta(hours=9))
-MEET_NAMES = {1: "서울", 2: "제주", 3: "부경"}
-SYNC_HTTP_CHUNK_SIZE = 35  # Cloudflare D1 무료 플랜(호출당 50쿼리 제한) 안전 청크
+      if (method === "POST") {
+        const authErr = verifyAdminKey(request, env, allowedOrigin);
+        if (authErr) return authErr;
 
+        if (url.pathname === "/api/admin/sync") {
+          return handleAdminSync(request, url, env, ctx, allowedOrigin);
+        }
+        if (url.pathname === "/api/admin/batch-history") {
+          return handleAdminBatchHistory(request, env, allowedOrigin);
+        }
+        if (url.pathname === "/api/admin/kra-proxy") {
+          return handleAdminKraProxy(request, allowedOrigin);
+        }
+        return jsonResponse({ error: "Not Found" }, 404, allowedOrigin);
+      }
 
-def get_clean_service_key() -> str:
-    """Encoding/Decoding 어느 키를 넣어도 이중 인코딩(%252B)을 방지합니다."""
-    raw = os.environ.get("DATA_GO_KR_KEY", "").strip()
-    if not raw:
-        raise RuntimeError("환경변수 DATA_GO_KR_KEY가 설정되지 않았습니다.")
-    return unquote(raw)
+      return jsonResponse({ error: "Method Not Allowed" }, 405, allowedOrigin);
+    } catch (err) {
+      return jsonResponse(
+        { error: "Internal Server Error", detail: String(err?.message || err) },
+        500,
+        allowedOrigin
+      );
+    }
+  },
+};
 
+// ============================================================================
+// 공개 API 핸들러
+// ============================================================================
 
-def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
-    try:
-        if val is None or str(val).strip() == "":
-            return default
-        return float(val)
-    except (TypeError, ValueError):
-        return default
+async function handleGetRaces(url, env, ctx, allowedOrigin) {
+  const dateParam = (url.searchParams.get("date") || "").trim();
+  const meetParam = (url.searchParams.get("meet") || "").trim();
 
+  const cacheKeyUrl = new URL(url.origin + "/api/races");
+  if (dateParam) cacheKeyUrl.searchParams.set("date", dateParam);
+  if (meetParam) cacheKeyUrl.searchParams.set("meet", meetParam);
+  const cacheKey = new Request(cacheKeyUrl.toString(), { method: "GET" });
 
-def safe_int(val: Any, default: int = 0) -> int:
-    try:
-        if val is None or str(val).strip() == "":
-            return default
-        return int(float(val))
-    except (TypeError, ValueError):
-        return default
+  const cache = caches.default;
+  const cached = await cache.match(cacheKey);
+  if (cached) return toBrowserFreshResponse(cached, allowedOrigin, "HIT");
 
+  const datesRes = await env.DB.prepare(
+    `SELECT DISTINCT rc_date FROM weekly_races ORDER BY rc_date DESC LIMIT 12`
+  ).all();
+  const availableDates = (datesRes.results || []).map((r) => r.rc_date);
+  const targetDate = dateParam || availableDates[0] || "";
 
-def parse_race_time(val: Any) -> Optional[float]:
-    """주파기록이 '73.4'(초) 또는 '1:13.4'(분:초) 어느 형식으로 와도 초(float)로 변환합니다."""
-    if val is None:
-        return None
-    s = str(val).strip()
-    if not s:
-        return None
-    if ":" in s:
-        parts = s.split(":")
-        try:
-            if len(parts) == 2:
-                return round(float(parts[0]) * 60.0 + float(parts[1]), 2)
-        except ValueError:
-            return None
-    return safe_float(s)
+  if (!targetDate) {
+    return respondAndEdgeCache(cache, cacheKey, { rc_date: null, available_dates: [], races: [] }, env, ctx, allowedOrigin, 60);
+  }
 
+  let stmt;
+  if (meetParam && ["1", "2", "3"].includes(meetParam)) {
+    stmt = env.DB.prepare(
+      `SELECT race_id, rc_date, meet, rc_no, dist, grade, track_cond, status, race_json, result_json, updated_at
+         FROM weekly_races
+        WHERE rc_date = ? AND meet = ?
+        ORDER BY meet ASC, rc_no ASC`
+    ).bind(targetDate, Number(meetParam));
+  } else {
+    stmt = env.DB.prepare(
+      `SELECT race_id, rc_date, meet, rc_no, dist, grade, track_cond, status, race_json, result_json, updated_at
+         FROM weekly_races
+        WHERE rc_date = ?
+        ORDER BY meet ASC, rc_no ASC`
+    ).bind(targetDate);
+  }
 
-def calc_fair_probs(win_odds: List[Optional[float]], power: float = 1.15) -> List[float]:
-    """단승 배당률 목록에서 마진 제거 + Favorite-Longshot Bias 보정 공정 승률(합계 1.0)을 산출합니다."""
-    raw_implied: List[float] = []
-    for odd in win_odds:
-        val = safe_float(odd, 0.0) or 0.0
-        raw_implied.append((1.0 / val) ** power if val > 1.0 else 0.0)
+  const rowsRes = await stmt.all();
+  const races = (rowsRes.results || []).map(formatRaceRow);
 
-    total = sum(raw_implied)
-    if total <= 0.0:
-        return [round(1.0 / len(win_odds), 4) for _ in win_odds] if win_odds else []
-    return [round(p / total, 4) for p in raw_implied]
+  return respondAndEdgeCache(cache, cacheKey, {
+    rc_date: targetDate,
+    meet: meetParam ? Number(meetParam) : null,
+    available_dates: availableDates,
+    count: races.length,
+    races,
+  }, env, ctx, allowedOrigin);
+}
 
+async function handleGetRaceDetail(url, raceId, env, ctx, allowedOrigin) {
+  const cacheKey = new Request(`${url.origin}/api/race/${encodeURIComponent(raceId)}`, { method: "GET" });
+  const cache = caches.default;
+  const cached = await cache.match(cacheKey);
+  if (cached) return toBrowserFreshResponse(cached, allowedOrigin, "HIT");
 
-_USE_WORKER_PROXY = False
+  const row = await env.DB.prepare(
+    `SELECT race_id, rc_date, meet, rc_no, dist, grade, track_cond, status, race_json, result_json, updated_at
+       FROM weekly_races WHERE race_id = ?`
+  ).bind(raceId).first();
 
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Connection": "close",
+  if (!row) return jsonResponse({ error: "Race not found", race_id: raceId }, 404, allowedOrigin);
+  return respondAndEdgeCache(cache, cacheKey, formatRaceRow(row), env, ctx, allowedOrigin);
+}
+
+async function handleSearchHorses(url, env, ctx, allowedOrigin) {
+  const q = (url.searchParams.get("q") || "").trim();
+  const cacheKeyUrl = new URL(url.origin + "/api/horses");
+  if (q) cacheKeyUrl.searchParams.set("q", q);
+  const cacheKey = new Request(cacheKeyUrl.toString(), { method: "GET" });
+
+  const cache = caches.default;
+  const cached = await cache.match(cacheKey);
+  if (cached) return toBrowserFreshResponse(cached, allowedOrigin, "HIT");
+
+  let rowsRes;
+  if (q) {
+    const like = `%${q}%`;
+    rowsRes = await env.DB.prepare(
+      `SELECT hr_no, hr_name, origin, sex, age, sire, dam, trainer, rating, best_tasf, updated_at
+         FROM horses
+        WHERE hr_name LIKE ? OR hr_no LIKE ? OR trainer LIKE ?
+        ORDER BY COALESCE(best_tasf, 0) DESC
+        LIMIT 50`
+    ).bind(like, like, like).all();
+  } else {
+    rowsRes = await env.DB.prepare(
+      `SELECT hr_no, hr_name, origin, sex, age, sire, dam, trainer, rating, best_tasf, updated_at
+         FROM horses
+        ORDER BY COALESCE(best_tasf, 0) DESC
+        LIMIT 50`
+    ).all();
+  }
+
+  return respondAndEdgeCache(cache, cacheKey, { count: (rowsRes.results || []).length, horses: rowsRes.results || [] }, env, ctx, allowedOrigin, 300);
+}
+
+async function handleGetHorseDetail(url, hrNo, env, ctx, allowedOrigin) {
+  const cacheKey = new Request(`${url.origin}/api/horse/${encodeURIComponent(hrNo)}`, { method: "GET" });
+  const cache = caches.default;
+  const cached = await cache.match(cacheKey);
+  if (cached) return toBrowserFreshResponse(cached, allowedOrigin, "HIT");
+
+  const horse = await env.DB.prepare(`SELECT * FROM horses WHERE hr_no = ?`).bind(hrNo).first();
+  const runsRes = await env.DB.prepare(
+    `SELECT * FROM horse_runs WHERE hr_no = ? ORDER BY rc_date DESC, rc_no DESC LIMIT 20`
+  ).bind(hrNo).all();
+
+  if (!horse && (!runsRes.results || runsRes.results.length === 0)) {
+    return jsonResponse({ error: "Horse not found", hr_no: hrNo }, 404, allowedOrigin);
+  }
+
+  const payload = {
+    horse: horse ? { ...horse, profile: safeJsonParse(horse.profile_json, {}) } : { hr_no: hrNo },
+    runs: runsRes.results || [],
+  };
+  return respondAndEdgeCache(cache, cacheKey, payload, env, ctx, allowedOrigin, 300);
+}
+
+// ============================================================================
+// 관리자 API 핸들러
+// ============================================================================
+
+async function handleAdminSync(request, url, env, ctx, allowedOrigin) {
+  const body = await request.json();
+  const races = Array.isArray(body?.races) ? body.races : [];
+  const horses = Array.isArray(body?.horses) ? body.horses : [];
+  const horseRuns = Array.isArray(body?.horse_runs) ? body.horse_runs : [];
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  const raceStmts = [];
+  const horseStmts = [];
+  const runStmts = [];
+  const purgeUrls = new Set();
+
+  if (races.length > 0) purgeUrls.add(`${url.origin}/api/races`);
+  if (horses.length > 0) purgeUrls.add(`${url.origin}/api/horses`);
+
+  for (const r of races) {
+    if (!r.race_id || !r.rc_date || !r.meet || !r.rc_no) continue;
+
+    // results 모드에서 race_json을 생략한 경우 '{}'로 넘겨 기존 race_json/dist/grade 보존
+    const hasRaceJson =
+      r.race_json !== undefined &&
+      r.race_json !== null &&
+      (typeof r.race_json === "string" ? r.race_json.trim() !== "" && r.race_json.trim() !== "{}" : Object.keys(r.race_json).length > 0);
+    const raceJsonStr = hasRaceJson
+      ? (typeof r.race_json === "string" ? r.race_json : JSON.stringify(r.race_json))
+      : "{}";
+
+    const resultJsonStr =
+      r.result_json === undefined || r.result_json === null
+        ? null
+        : typeof r.result_json === "string" ? r.result_json : JSON.stringify(r.result_json);
+
+    raceStmts.push(
+      env.DB.prepare(
+        `INSERT INTO weekly_races
+           (race_id, rc_date, meet, rc_no, dist, grade, track_cond, status, race_json, result_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(race_id) DO UPDATE SET
+           dist        = CASE WHEN excluded.dist > 0 THEN excluded.dist ELSE weekly_races.dist END,
+           grade       = CASE WHEN excluded.grade != '' THEN excluded.grade ELSE weekly_races.grade END,
+           track_cond  = CASE WHEN excluded.track_cond != '' THEN excluded.track_cond ELSE weekly_races.track_cond END,
+           status      = CASE WHEN excluded.status != '' THEN excluded.status ELSE weekly_races.status END,
+           race_json   = CASE WHEN excluded.race_json != '{}' THEN excluded.race_json ELSE weekly_races.race_json END,
+           result_json = COALESCE(excluded.result_json, weekly_races.result_json),
+           updated_at  = excluded.updated_at`
+      ).bind(
+        String(r.race_id), String(r.rc_date), Number(r.meet), Number(r.rc_no),
+        Number(r.dist || 0), String(r.grade || ""), String(r.track_cond || ""),
+        String(r.status || "UPCOMING"), raceJsonStr, resultJsonStr, nowSec
+      )
+    );
+
+    purgeUrls.add(`${url.origin}/api/race/${encodeURIComponent(String(r.race_id))}`);
+    purgeUrls.add(`${url.origin}/api/races?date=${encodeURIComponent(String(r.rc_date))}`);
+    purgeUrls.add(`${url.origin}/api/races?date=${encodeURIComponent(String(r.rc_date))}&meet=${Number(r.meet)}`);
+  }
+
+  for (const h of horses) {
+    if (!h.hr_no) continue;
+    // 빈 객체 {}일 때는 null로 넘겨 기존 profile_json을 덮어쓰지 않도록 방어
+    const hasProfile =
+      h.profile_json !== undefined &&
+      h.profile_json !== null &&
+      (typeof h.profile_json === "string"
+        ? h.profile_json.trim() !== "" && h.profile_json.trim() !== "{}"
+        : Object.keys(h.profile_json).length > 0);
+    const profileStr = hasProfile
+      ? (typeof h.profile_json === "string" ? h.profile_json : JSON.stringify(h.profile_json))
+      : null;
+
+    horseStmts.push(
+      env.DB.prepare(
+        `INSERT INTO horses
+           (hr_no, hr_name, origin, sex, age, sire, dam, trainer, rating, best_tasf, profile_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(hr_no) DO UPDATE SET
+           hr_name      = CASE WHEN excluded.hr_name != '' THEN excluded.hr_name ELSE horses.hr_name END,
+           origin       = CASE WHEN excluded.origin != '' THEN excluded.origin ELSE horses.origin END,
+           sex          = CASE WHEN excluded.sex != '' THEN excluded.sex ELSE horses.sex END,
+           age          = COALESCE(excluded.age, horses.age),
+           sire         = CASE WHEN excluded.sire != '' THEN excluded.sire ELSE horses.sire END,
+           dam          = CASE WHEN excluded.dam != '' THEN excluded.dam ELSE horses.dam END,
+           trainer      = CASE WHEN excluded.trainer != '' THEN excluded.trainer ELSE horses.trainer END,
+           rating       = COALESCE(excluded.rating, horses.rating),
+           best_tasf    = MAX(COALESCE(horses.best_tasf, 0), COALESCE(excluded.best_tasf, 0)),
+           profile_json = COALESCE(excluded.profile_json, horses.profile_json),
+           updated_at   = excluded.updated_at`
+      ).bind(
+        String(h.hr_no), String(h.hr_name || ""), String(h.origin || ""), String(h.sex || ""),
+        h.age ?? null, String(h.sire || ""), String(h.dam || ""), String(h.trainer || ""),
+        h.rating ?? null, h.best_tasf ?? null, profileStr, nowSec
+      )
+    );
+    purgeUrls.add(`${url.origin}/api/horse/${encodeURIComponent(String(h.hr_no))}`);
+  }
+
+  for (const hr of horseRuns) {
+    if (!hr.run_id || !hr.hr_no || !hr.rc_date) continue;
+    runStmts.push(
+      env.DB.prepare(
+        `INSERT INTO horse_runs
+           (run_id, hr_no, hr_name, rc_date, meet, rc_no, dist, ord, rc_time, s1f, g3f, g1f,
+            wg_budam, wg_hr, track_cond, jockey, trainer, speed_rating, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET
+           hr_name      = excluded.hr_name,
+           dist         = excluded.dist,
+           ord          = excluded.ord,
+           rc_time      = excluded.rc_time,
+           s1f          = COALESCE(excluded.s1f, horse_runs.s1f),
+           g3f          = COALESCE(excluded.g3f, horse_runs.g3f),
+           g1f          = COALESCE(excluded.g1f, horse_runs.g1f),
+           wg_budam     = COALESCE(excluded.wg_budam, horse_runs.wg_budam),
+           wg_hr        = COALESCE(excluded.wg_hr, horse_runs.wg_hr),
+           track_cond   = CASE WHEN excluded.track_cond != '' THEN excluded.track_cond ELSE horse_runs.track_cond END,
+           jockey       = CASE WHEN excluded.jockey != '' THEN excluded.jockey ELSE horse_runs.jockey END,
+           trainer      = CASE WHEN excluded.trainer != '' THEN excluded.trainer ELSE horse_runs.trainer END,
+           speed_rating = COALESCE(excluded.speed_rating, horse_runs.speed_rating),
+           updated_at   = excluded.updated_at`
+      ).bind(
+        String(hr.run_id), String(hr.hr_no), String(hr.hr_name || ""), String(hr.rc_date),
+        Number(hr.meet || 0), Number(hr.rc_no || 0), Number(hr.dist || 0),
+        hr.ord ?? null, hr.rc_time ?? null, hr.s1f ?? null, hr.g3f ?? null, hr.g1f ?? null,
+        hr.wg_budam ?? null, hr.wg_hr ?? null, String(hr.track_cond || ""),
+        String(hr.jockey || ""), String(hr.trainer || ""), hr.speed_rating ?? null, nowSec
+      )
+    );
+  }
+
+  await executeInBatches(env.DB, raceStmts, D1_BATCH_CHUNK_SIZE);
+  await executeInBatches(env.DB, horseStmts, D1_BATCH_CHUNK_SIZE);
+  await executeInBatches(env.DB, runStmts, D1_BATCH_CHUNK_SIZE);
+
+  const cache = caches.default;
+  const purgeTask = Promise.all(
+    Array.from(purgeUrls).map((u) => cache.delete(new Request(u, { method: "GET" })))
+  );
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(purgeTask);
+  else await purgeTask;
+
+  return jsonResponse({
+    ok: true,
+    upserted_races: raceStmts.length,
+    upserted_horses: horseStmts.length,
+    upserted_horse_runs: runStmts.length,
+    purged_cache_keys: purgeUrls.size,
+    updated_at: nowSec,
+  }, 200, allowedOrigin);
+}
+
+async function handleAdminBatchHistory(request, env, allowedOrigin) {
+  const body = await request.json();
+  const rawList = Array.isArray(body?.hr_nos) ? body.hr_nos : [];
+  const limitPerHorse = Math.min(Math.max(Number(body?.limit_per_horse || 6), 1), 20);
+  const uniqueHrNos = Array.from(new Set(rawList.map((v) => String(v || "").trim()).filter(Boolean)));
+
+  if (uniqueHrNos.length === 0) {
+    return jsonResponse({ history: {}, requested: 0, matched: 0 }, 200, allowedOrigin);
+  }
+
+  const history = {};
+  for (const hrNo of uniqueHrNos) history[hrNo] = [];
+
+  for (let i = 0; i < uniqueHrNos.length; i += SQL_IN_CHUNK_SIZE) {
+    const chunk = uniqueHrNos.slice(i, i + SQL_IN_CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(",");
+    const res = await env.DB.prepare(
+      `SELECT run_id, hr_no, hr_name, rc_date, meet, rc_no, dist, ord, rc_time,
+              s1f, g3f, g1f, wg_budam, wg_hr, track_cond, jockey, trainer, speed_rating
+         FROM horse_runs
+        WHERE hr_no IN (${placeholders})
+        ORDER BY hr_no ASC, rc_date DESC, rc_no DESC`
+    ).bind(...chunk).all();
+
+    for (const row of res.results || []) {
+      const bucket = history[row.hr_no];
+      if (bucket && bucket.length < limitPerHorse) bucket.push(row);
+    }
+  }
+
+  const matched = Object.values(history).filter((arr) => arr.length > 0).length;
+  return jsonResponse({ history, requested: uniqueHrNos.length, matched, limit_per_horse: limitPerHorse }, 200, allowedOrigin);
+}
+
+// ============================================================================
+// 유틸리티
+// ============================================================================
+
+async function executeInBatches(db, statements, chunkSize) {
+  for (let i = 0; i < statements.length; i += chunkSize) {
+    const slice = statements.slice(i, i + chunkSize);
+    if (slice.length > 0) await db.batch(slice);
+  }
+}
+
+function formatRaceRow(row) {
+  return {
+    race_id: row.race_id,
+    rc_date: row.rc_date,
+    meet: row.meet,
+    rc_no: row.rc_no,
+    dist: row.dist,
+    grade: row.grade,
+    track_cond: row.track_cond,
+    status: row.status,
+    data: safeJsonParse(row.race_json, {}),
+    result: row.result_json ? safeJsonParse(row.result_json, null) : null,
+    updated_at: row.updated_at,
+  };
+}
+
+function safeJsonParse(str, fallback) {
+  try { return JSON.parse(str); } catch { return fallback; }
 }
 
 
-def fetch_kra_api(
-    url: str,
-    rc_date: str,
-    meet: int,
-    service_key: str,
-    worker_url: str = "",
-    admin_key: str = "",
-) -> List[Dict[str, Any]]:
-    global _USE_WORKER_PROXY
-    params = {
-        "serviceKey": service_key,
-        "rc_date": rc_date,
-        "meet": str(meet),
-        "pageNo": "1",
-        "numOfRows": "300",
-        "_type": "json",
-    }
+async function handleAdminKraProxy(request, allowedOrigin) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse({ error: "Invalid JSON body" }, 400, allowedOrigin);
+  }
+  const rawUrl = String(body?.url || "").trim();
+  if (!rawUrl.startsWith("https://apis.data.go.kr/B551015/")) {
+    return jsonResponse({ error: "Only KRA OpenAPI URLs (B551015) are allowed" }, 400, allowedOrigin);
+  }
+  const targetUrl = new URL(rawUrl);
+  const params = body?.params && typeof body.params === "object" ? body.params : {};
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null) targetUrl.searchParams.set(k, String(v));
+  }
+  const upstream = await fetch(targetUrl.toString(), {
+    method: "GET",
+    headers: {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+      "Accept": "application/json, text/plain, */*",
+    },
+  });
+  const text = await upstream.text();
+  return new Response(text, {
+    status: upstream.status,
+    headers: {
+      "Content-Type": upstream.headers.get("Content-Type") || "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...buildCorsHeaders(allowedOrigin),
+    },
+  });
+}
 
-    resp = None
-    if not _USE_WORKER_PROXY:
-        last_err = None
-        for attempt in range(2):
-            try:
-                resp = requests.get(url, params=params, headers=BROWSER_HEADERS, timeout=15)
-                break
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
-                last_err = exc
-                print(f"[WARN] 직접 호출 실패 ({attempt + 1}/2) date={rc_date} meet={meet}: {exc}")
-                time.sleep(1.5)
-        if resp is None:
-            if worker_url and admin_key:
-                print("[INFO] GitHub Actions 직접 접속 차단 감지 -> Cloudflare Worker 프록시 경유로 자동 전환합니다.")
-                _USE_WORKER_PROXY = True
-            else:
-                raise last_err
+function verifyAdminKey(request, env, allowedOrigin) {
+  const expected = env.ADMIN_API_KEY;
+  if (!expected) return jsonResponse({ error: "ADMIN_API_KEY is not configured" }, 500, allowedOrigin);
+  if ((request.headers.get("X-Admin-Key") || "") !== expected) {
+    return jsonResponse({ error: "Unauthorized" }, 401, allowedOrigin);
+  }
+  return null;
+}
 
-    if _USE_WORKER_PROXY:
-        proxy_endpoint = f"{worker_url.rstrip('/')}/api/admin/kra-proxy"
-        resp = requests.post(
-            proxy_endpoint,
-            headers={"X-Admin-Key": admin_key, "Content-Type": "application/json"},
-            json={"url": url, "params": params},
-            timeout=25,
-        )
+async function respondAndEdgeCache(cache, cacheKey, payload, env, ctx, allowedOrigin, ttlOverride) {
+  const edgeTtl = Number(ttlOverride ?? env.EDGE_CACHE_TTL ?? 180);
+  const bodyText = JSON.stringify(payload);
+  const edgeResponse = new Response(bodyText, {
+    status: 200,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": `public, max-age=${edgeTtl}` },
+  });
+  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(cache.put(cacheKey, edgeResponse));
+  else await cache.put(cacheKey, edgeResponse);
 
-    if resp.status_code != 200:
-        preview = (resp.text or "")[:300].replace("\n", " ")
-        raise RuntimeError(f"KRA API HTTP {resp.status_code} (date={rc_date}, meet={meet}): {preview}")
+  return new Response(bodyText, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+      "X-Edge-Cache": "MISS",
+      ...buildCorsHeaders(allowedOrigin),
+    },
+  });
+}
 
-    try:
-        data = resp.json()
-    except ValueError as exc:
-        preview = (resp.text or "")[:300].replace("\n", " ")
-        raise RuntimeError(f"KRA API JSON 파싱 실패 (date={rc_date}, meet={meet}): {preview}") from exc
+function toBrowserFreshResponse(cachedResponse, allowedOrigin, cacheStatus) {
+  const headers = new Headers(cachedResponse.headers);
+  headers.set("Cache-Control", "no-store, no-cache, must-revalidate");
+  headers.set("X-Edge-Cache", cacheStatus);
+  for (const [k, v] of Object.entries(buildCorsHeaders(allowedOrigin))) headers.set(k, v);
+  return new Response(cachedResponse.body, { status: cachedResponse.status, headers });
+}
 
-    header = data.get("response", {}).get("header", {})
-    result_code = str(header.get("resultCode") or "")
-    if result_code and result_code not in ("00", "0"):
-        raise RuntimeError(f"KRA API 오류코드 {result_code}: {header.get('resultMsg')}")
+function buildCorsHeaders(allowedOrigin) {
+  return {
+    "Access-Control-Allow-Origin": allowedOrigin,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Admin-Key",
+  };
+}
 
-    items = data.get("response", {}).get("body", {}).get("items", {})
-    if not items:
-        return []
-    item_list = items.get("item", [])
-    if isinstance(item_list, dict):
-        return [item_list]
-    return item_list if isinstance(item_list, list) else []
-
-
-def fetch_batch_history(
-    worker_url: str, admin_key: str, hr_nos: List[str], limit_per_horse: int = 6
-) -> Dict[str, List[Dict[str, Any]]]:
-    if not hr_nos:
-        return {}
-    endpoint = f"{worker_url.rstrip('/')}/api/admin/batch-history"
-    resp = requests.post(
-        endpoint,
-        headers={"X-Admin-Key": admin_key, "Content-Type": "application/json"},
-        json={"hr_nos": hr_nos, "limit_per_horse": limit_per_horse},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json().get("history", {})
-
-
-def _post_sync_chunk(
-    endpoint: str,
-    admin_key: str,
-    races: List[Dict[str, Any]],
-    horses: List[Dict[str, Any]],
-    horse_runs: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    resp = requests.post(
-        endpoint,
-        headers={"X-Admin-Key": admin_key, "Content-Type": "application/json"},
-        json={"races": races, "horses": horses, "horse_runs": horse_runs},
-        timeout=60,
-    )
-    resp.raise_for_status()
-    return resp.json()
-
-
-def push_sync_to_worker(
-    worker_url: str,
-    admin_key: str,
-    races: List[Dict[str, Any]],
-    horses: List[Dict[str, Any]],
-    horse_runs: List[Dict[str, Any]],
-) -> Dict[str, Any]:
-    """
-    Cloudflare D1 무료 플랜의 'Worker 1회 호출당 50쿼리 제한'을 절대 넘지 않도록
-    races / horses / horse_runs를 각각 SYNC_HTTP_CHUNK_SIZE(35건)씩 쪼개어 순차 전송합니다.
-    """
-    endpoint = f"{worker_url.rstrip('/')}/api/admin/sync"
-    totals = {"ok": True, "calls": 0, "upserted_races": 0, "upserted_horses": 0, "upserted_horse_runs": 0}
-
-    for i in range(0, len(races), SYNC_HTTP_CHUNK_SIZE):
-        res = _post_sync_chunk(endpoint, admin_key, races[i:i + SYNC_HTTP_CHUNK_SIZE], [], [])
-        totals["calls"] += 1
-        totals["upserted_races"] += res.get("upserted_races", 0)
-
-    for i in range(0, len(horses), SYNC_HTTP_CHUNK_SIZE):
-        res = _post_sync_chunk(endpoint, admin_key, [], horses[i:i + SYNC_HTTP_CHUNK_SIZE], [])
-        totals["calls"] += 1
-        totals["upserted_horses"] += res.get("upserted_horses", 0)
-
-    for i in range(0, len(horse_runs), SYNC_HTTP_CHUNK_SIZE):
-        res = _post_sync_chunk(endpoint, admin_key, [], [], horse_runs[i:i + SYNC_HTTP_CHUNK_SIZE])
-        totals["calls"] += 1
-        totals["upserted_horse_runs"] += res.get("upserted_horse_runs", 0)
-
-    return totals
-
-
-def get_target_dates(mode: str, explicit_date: Optional[str]) -> List[str]:
-    if explicit_date:
-        return [explicit_date.strip()]
-    today = dt.datetime.now(KST).date()
-    if mode == "full":
-        # 목/금 실행 기준: 당일 + 향후 3일치(금·토·일) 일괄 수집
-        return [(today + dt.timedelta(days=offset)).strftime("%Y%m%d") for offset in (0, 1, 2, 3)]
-    if mode == "results":
-        # 일요일 밤 실행 기준: 금(-2)·토(-1)·일(0) 3일치 성적 누락 없이 일괄 누적
-        return [(today - dt.timedelta(days=offset)).strftime("%Y%m%d") for offset in (2, 1, 0)]
-    return [today.strftime("%Y%m%d")]
-
-
-def eval_horse_6axes(runner: Dict[str, Any]) -> Dict[str, Any]:
-    """개별 마필 6축 변수 판정 (2축 중첩=주의, 3축 이상=경고)"""
-    reasons: List[str] = []
-    if runner["pai"] <= -4.0:
-        reasons.append(f"전개·경합 손실 ({runner['pai']:+.1f})")
-    if runner["fsi"] < 97.5:
-        reasons.append(f"막판 방전 위험 ({runner['fsi']:.1f}%)")
-    if runner["sos"] <= -2.0:
-        reasons.append(f"약편성 거품 ({runner['sos']:+.1f})")
-    if runner["gpb"] <= -2.5:
-        reasons.append(f"게이트·주로 불리 ({runner['gpb']:+.1f}%)")
-    if runner["bfiLevel"] == "warn":
-        reasons.append(f"컨디션·피로 변수 ({runner['bfi']})")
-    if runner["wis"] < 0 or runner.get("jockeyChanged"):
-        reasons.append("조교 감소/기수 교체")
-
-    level = "warning" if len(reasons) >= 3 else ("watch" if len(reasons) >= 2 else "none")
-    return {"level": level, "count": len(reasons), "reasons": reasons}
-
-
-def eval_race_6axes(runners: List[Dict[str, Any]], track_moisture: int) -> Dict[str, Any]:
-    """경주 전체 6축 변수 판정 (2~3축 중첩=주의, 4축 이상=경고)"""
-    front_loss = sum(1 for r in runners if r["pai"] <= -4.0)
-    fatigue_cnt = sum(1 for r in runners if r["bfiLevel"] == "warn")
-    jockey_chg = sum(1 for r in runners if r.get("jockeyChanged"))
-    top3_tasf = sorted([r["tasf"] for r in runners], reverse=True)[:3]
-    tasf_gap = round(top3_tasf[0] - top3_tasf[-1], 1) if len(top3_tasf) == 3 else 9.9
-
-    axes = [
-        {"id": "① 선행 경합·전개 붕괴", "active": front_loss >= 3, "desc": f"초반 전개 손실 마필 {front_loss}두"},
-        {"id": "② 거리·등급 급변", "active": any(r.get("distChange") for r in runners), "desc": "해당 거리 첫 도전·급연장 마필 포함"},
-        {"id": "③ 컨디션·피로 반동", "active": fatigue_cnt >= 2, "desc": f"피로반동·과열 주의 마필 {fatigue_cnt}두"},
-        {"id": "④ 기수·장구 교체", "active": jockey_chg >= 2, "desc": f"기수 교체 마필 {jockey_chg}두"},
-        {"id": "⑤ 주로·날씨 변수", "active": track_moisture >= 12, "desc": f"주로 함수율 {track_moisture}% (변동 구간)"},
-        {"id": "⑥ 상위권 체급 초접전", "active": tasf_gap <= 4.0, "desc": f"1~3위 보정스피드 격차 {tasf_gap}점"},
-    ]
-    active_cnt = sum(1 for a in axes if a["active"])
-    level = "warning" if active_cnt >= 4 else ("watch" if active_cnt >= 2 else "none")
-    return {"level": level, "activeCount": active_cnt, "axes": axes}
-
-
-def build_race_payload(
-    rc_date: str,
-    meet: int,
-    rc_no: int,
-    runners: List[Dict[str, Any]],
-    history_map: Dict[str, List[Dict[str, Any]]],
-    track_moisture: int = 6,
-) -> Dict[str, Any]:
-    """1경주 분량의 8대 지표 + 개별/경주 6축 변수 + 예상승률/공정배당 JSON을 조립합니다."""
-    race_id = f"{rc_date}_{meet}_{rc_no}"
-    first = runners[0] if runners else {}
-    dist = safe_int(first.get("rcDist"), 0)
-    grade = str(first.get("rank") or "")
-
-    scored: List[Dict[str, Any]] = []
-    for idx, r in enumerate(runners):
-        hr_no = str(r.get("hrNo") or "").strip()
-        past = history_map.get(hr_no, [])
-        valid_speeds = [safe_float(x.get("speed_rating")) for x in past if safe_float(x.get("speed_rating")) is not None]
-        tasf = round(sum(valid_speeds[:3]) / len(valid_speeds[:3]), 1) if valid_speeds else 75.0
-
-        wg_budam = safe_float(r.get("wgBudam"), 54.0) or 54.0
-        wg_hr = safe_float(past[0].get("wg_hr"), 480.0) if past else 480.0
-        wbr = round((wg_budam / max(wg_hr, 350.0)) * 100.0, 1)
-        prev_dist = safe_int(past[0].get("dist"), dist) if past else dist
-        dist_change = abs(dist - prev_dist) >= 200
-
-        # 직전 경주 기수와 현재 기수 비교로 실제 기수 교체 판정
-        cur_jockey = str(r.get("jkName") or "").strip()
-        prev_jockey = str(past[0].get("jockey") or "").strip() if past else ""
-        jockey_changed = bool(prev_jockey and cur_jockey and prev_jockey != cur_jockey)
-
-        s1f_vals = [safe_float(x.get("s1f")) for x in past if safe_float(x.get("s1f")) is not None]
-        g3f_vals = [safe_float(x.get("g3f")) for x in past if safe_float(x.get("g3f")) is not None]
-        avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else 13.8
-        avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else 38.5
-        style = "선행" if avg_s1f <= 13.5 else ("선입" if avg_s1f <= 14.0 else "추입")
-        fsi = round((38.5 / max(avg_g3f, 33.0)) * 100.0, 1)
-
-        runner_obj = {
-            "gate": safe_int(r.get("chulNo"), idx + 1),
-            "hrNo": hr_no,
-            "name": str(r.get("hrName") or ""),
-            "style": style,
-            "rating": safe_int(r.get("rating"), 0),
-            "weight": wg_budam,
-            "jockey": cur_jockey,
-            "prevJockey": prev_jockey,
-            "jockeyChanged": jockey_changed,
-            "trainer": str(r.get("trName") or ""),
-            "tasf": tasf,
-            "pai": 0.0,
-            "fsi": fsi,
-            "sos": 0.0,
-            "gpb": 0.0,
-            "wbr": wbr,
-            "bfi": "보합세",
-            "bfiLevel": "mid",
-            "wis": 0,
-            "s1f": avg_s1f,
-            "g3f": avg_g3f,
-            "distChange": dist_change,
-            "recent5": [safe_int(x.get("ord"), 9) for x in past[:5]],
-        }
-        scored.append(runner_obj)
-
-    front_count = sum(1 for x in scored if x["style"] == "선행")
-    for x in scored:
-        if front_count >= 4:
-            x["pai"] = -5.5 if x["style"] == "선행" else (6.0 if x["style"] == "추입" else 2.0)
-        elif front_count <= 1:
-            x["pai"] = 5.0 if x["style"] == "선행" else (-2.5 if x["style"] == "추입" else 1.0)
-        else:
-            x["pai"] = 0.5
-        x["risk"] = eval_horse_6axes(x)
-
-    raw_odds = [r.get("winOdds") for r in runners]
-    if any((safe_float(o, 0.0) or 0.0) > 1.0 for o in raw_odds):
-        probs = calc_fair_probs(raw_odds, power=1.15)
-        for x, p in zip(scored, probs):
-            x["fairWinPct"] = round(p * 100.0, 1)
-            x["fairOdds"] = round(100.0 / max(x["fairWinPct"], 0.5), 1)
-    else:
-        scores = [
-            0.45 * x["tasf"] + 0.8 * x["pai"] + 0.35 * (x["fsi"] - 100.0)
-            + 0.7 * x["sos"] + 0.6 * x["gpb"] + 0.05 * x["wis"]
-            for x in scored
-        ]
-        m = max(scores) if scores else 0.0
-        exps = [math.exp((s - m) / 3.8) for s in scores]
-        total = sum(exps) or 1.0
-        for x, e in zip(scored, exps):
-            pct = round((e / total) * 100.0, 1)
-            x["fairWinPct"] = pct
-            x["fairOdds"] = round(100.0 / max(pct, 0.5), 1)
-
-    volatility = eval_race_6axes(scored, track_moisture)
-
-    return {
-        "race_id": race_id,
-        "rc_date": rc_date,
-        "meet": meet,
-        "rc_no": rc_no,
-        "dist": dist,
-        "grade": grade,
-        "track_cond": f"함수율 {track_moisture}%",
-        "status": "UPCOMING",
-        "race_json": {
-            "race_id": race_id,
-            "meetName": MEET_NAMES.get(meet, str(meet)),
-            "dist": dist,
-            "grade": grade,
-            "volatility": volatility,
-            "runners": scored,
-        },
-        "result_json": None,
-    }
-
-
-def collect_results(
-    rc_date: str, meet: int, service_key: str, worker_url: str = "", admin_key: str = ""
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """
-    경주별상세성적표(15089492)를 수집해:
-    1) weekly_races용 FINISHED + result_json 부분 업데이트 목록
-    2) horse_runs 누적 전적 목록
-    3) horses 마필 백과 업서트 목록
-    을 함께 생성합니다.
-    """
-    rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
-    runs: List[Dict[str, Any]] = []
-    horses_map: Dict[str, Dict[str, Any]] = {}
-    race_groups: Dict[int, List[Dict[str, Any]]] = {}
-
-    for row in rows:
-        rc_no = safe_int(row.get("rcNo"), 0)
-        hr_no = str(row.get("hrNo") or "").strip()
-        if rc_no <= 0 or not hr_no:
-            continue
-        dist = safe_int(row.get("rcDist"), 0)
-        rc_time = parse_race_time(row.get("rcTime"))
-        ord_num = safe_int(row.get("ord"), 99)
-        speed_rating = round(100.0 - max(0.0, ((rc_time or 80.0) - (dist / 16.2)) * 2.5), 1) if rc_time and dist else None
-
-        run_item = {
-            "run_id": f"{rc_date}_{meet}_{rc_no}_{hr_no}",
-            "hr_no": hr_no,
-            "hr_name": str(row.get("hrName") or ""),
-            "rc_date": rc_date,
-            "meet": meet,
-            "rc_no": rc_no,
-            "dist": dist,
-            "ord": ord_num,
-            "rc_time": rc_time,
-            "s1f": safe_float(row.get("s1f")),
-            "g3f": safe_float(row.get("g3f")),
-            "g1f": safe_float(row.get("g1f")),
-            "wg_budam": safe_float(row.get("wgBudam")),
-            "wg_hr": safe_float(row.get("wgHr")),
-            "track_cond": str(row.get("track") or ""),
-            "jockey": str(row.get("jkName") or ""),
-            "trainer": str(row.get("trName") or ""),
-            "speed_rating": speed_rating,
-        }
-        runs.append(run_item)
-
-        race_groups.setdefault(rc_no, []).append({
-            "ord": ord_num,
-            "gate": safe_int(row.get("chulNo"), 0),
-            "hrNo": hr_no,
-            "name": str(row.get("hrName") or ""),
-            "jockey": str(row.get("jkName") or ""),
-            "rcTime": rc_time,
-            "winOdds": safe_float(row.get("winOdds")),
-            "plcOdds": safe_float(row.get("plcOdds")),
-            "dist": dist,
-            "grade": str(row.get("rank") or ""),
-            "track": str(row.get("track") or ""),
-        })
-
-        origin_val = str(row.get("prdCty") or row.get("birthPlace") or "").strip()
-        horses_map[hr_no] = {
-            "hr_no": hr_no,
-            "hr_name": str(row.get("hrName") or ""),
-            "origin": origin_val,
-            "sex": str(row.get("sex") or ""),
-            "age": safe_int(row.get("age"), 0) or None,
-            "sire": "",
-            "dam": "",
-            "trainer": str(row.get("trName") or ""),
-            "rating": safe_int(row.get("rating"), 0) or None,
-            "best_tasf": speed_rating,
-            "profile_json": None,
-        }
-
-    # 경주 종료(FINISHED) 상태 + 착순 요약 result_json 생성 (기존 race_json은 worker가 보존)
-    race_updates: List[Dict[str, Any]] = []
-    for rc_no, items in sorted(race_groups.items()):
-        items_sorted = sorted(items, key=lambda x: (x["ord"] if x["ord"] > 0 else 99))
-        top3 = items_sorted[:3]
-        first_it = items_sorted[0]
-        race_updates.append({
-            "race_id": f"{rc_date}_{meet}_{rc_no}",
-            "rc_date": rc_date,
-            "meet": meet,
-            "rc_no": rc_no,
-            "dist": first_it["dist"],
-            "grade": first_it["grade"],
-            "track_cond": first_it["track"],
-            "status": "FINISHED",
-            "race_json": None,
-            "result_json": {
-                "top3": [{"ord": x["ord"], "gate": x["gate"], "name": x["name"], "winOdds": x["winOdds"]} for x in top3],
-                "finish_order": [
-                    {"ord": x["ord"], "gate": x["gate"], "hrNo": x["hrNo"], "name": x["name"], "rcTime": x["rcTime"]}
-                    for x in items_sorted
-                ],
-            },
-        })
-
-    return race_updates, runs, list(horses_map.values())
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="KRA 한국 경마 퀀트 수집·동기화 스크립트")
-    parser.add_argument("--mode", choices=["full", "patch", "results"], default="patch")
-    parser.add_argument("--rc-date", dest="rc_date", default=None, help="YYYYMMDD 수동 지정")
-    args = parser.parse_args()
-
-    service_key = get_clean_service_key()
-    worker_url = os.environ.get("KRA_WORKER_URL", "").strip()
-    admin_key = os.environ.get("KRA_ADMIN_KEY", "").strip()
-    if not worker_url or not admin_key:
-        raise RuntimeError("환경변수 KRA_WORKER_URL 및 KRA_ADMIN_KEY가 필요합니다.")
-
-    target_dates = get_target_dates(args.mode, args.rc_date)
-    all_races: List[Dict[str, Any]] = []
-    all_horses: List[Dict[str, Any]] = []
-    all_horse_runs: List[Dict[str, Any]] = []
-
-    for rc_date in target_dates:
-        for meet in (1, 2, 3):
-            if args.mode == "results":
-                race_updates, runs, horses = collect_results(rc_date, meet, service_key, worker_url, admin_key)
-                all_races.extend(race_updates)
-                all_horse_runs.extend(runs)
-                all_horses.extend(horses)
-                continue
-
-            entries = fetch_kra_api(KRA_ENTRY_SHEET_URL, rc_date, meet, service_key, worker_url, admin_key)
-            if not entries:
-                continue
-
-            grouped: Dict[int, List[Dict[str, Any]]] = {}
-            hr_nos: List[str] = []
-            for row in entries:
-                rc_no = safe_int(row.get("rcNo"), 0)
-                if rc_no <= 0:
-                    continue
-                grouped.setdefault(rc_no, []).append(row)
-                hr_no = str(row.get("hrNo") or "").strip()
-                if hr_no:
-                    hr_nos.append(hr_no)
-
-            history_map = fetch_batch_history(worker_url, admin_key, hr_nos, limit_per_horse=6)
-            for rc_no, runners in sorted(grouped.items()):
-                all_races.append(build_race_payload(rc_date, meet, rc_no, runners, history_map))
-
-    if not all_races and not all_horses and not all_horse_runs:
-        print(f"[INFO] 동기화할 데이터가 없습니다. dates={target_dates}, mode={args.mode}")
-        return 0
-
-    result = push_sync_to_worker(worker_url, admin_key, all_races, all_horses, all_horse_runs)
-    print(f"[OK] Worker sync 완료: {result}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+function jsonResponse(data, status, allowedOrigin) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...buildCorsHeaders(allowedOrigin) },
+  });
+}

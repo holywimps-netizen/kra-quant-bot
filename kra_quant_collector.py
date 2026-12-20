@@ -1,19 +1,33 @@
 #!/usr/bin/env python3
 """
-KRA 한국 경마 퀀트 수집·계산기 (kra_quant_collector.py - v2.1 버그 수정본)
+KRA 한국 경마 퀀트 수집·계산기 (kra_quant_collector.py - v3.0 통합 업그레이드)
 
-[5대 버그 수정 반영]
-1. D1 무료 플랜 'Worker 1회 호출당 50쿼리 제한' 방어: push_sync_to_worker에서 35건씩 HTTP 청킹 전송
-2. --mode results: 금·토·일 3일치 성적 일괄 수집 + weekly_races.status='FINISHED' & result_json 동시 갱신
-3. 기수 교체 실제 판정: 직전 경주 기수(past[0]['jockey'])와 현재 기수 비교(jockeyChanged)
-4. 주파기록(rcTime) '1:13.4'(분:초) / '73.4'(초) 양쪽 자동 파싱 + 산지(prdCty/birthPlace) 필드 보정
-5. 공공데이터포털 serviceKey 이중 인코딩 자동 방어(unquote) + 8대 지표·6축 변수 산출
+[v3.0 핵심 업그레이드]
+1. 6대 기존 버그/한계 완전 해결:
+   - 신마·미출전마 tasf=75.0 왜곡 해소 (주행심사 15056974 + 경주 평균·레이팅 보정)
+   - 경마장(서울/부경/제주)×거리별 표준 기준 기록 + 함수율·부담중량 보정 speed_rating
+   - 1전마 '피로반동' 오탐 버그 수정 (len(valid_speeds) >= 2 필수)
+   - fsi(막판버팀) 상한 포화(116.7%) 해제 및 초반/막판 비율 반영
+   - 함수율 6% 하드코딩 해제 (경주로현황자료 15161578 실측 연동)
+   - API 페이지네이션(pageNo 루프) 추가 및 35건 D1 안전 청킹 유지
+2. 2026 신규 KRA 공공 API 7종 안전 연동 (실패 시 자동 폴백):
+   - 15161578 경주로현황자료관리 (함수율·모래두께·모래보충일)
+   - 15160316 출전표정보 (장구 +/-, 취소/기수변경, 실제 조교횟수, 출전주기, 중량증감)
+   - 15058399 마필·기수·조교사 통산경주기록 (기수·조교사 최근 6개월/1년 승률·복승률)
+   - 15056974 주행심사 상세결과 (신마·휴양마 심사 주파기록)
+   - 15058559 확정배당율 통합 정보 (일요일 사후 ROI 검증용 전 승식 확정배당)
+   - 15159633 경주마 부상예측 변수 목록 (구보·습보·수영훈련·휴양기간 보강)
+   - 15173128 경마기수변경정보 (4개 경마장 통합 당일 기수변경)
+3. 3계층 역할 자동 판별 + 3~4조합 초압축 전략 탑재:
+   - 진짜 축(Core) / 위험 인기마(Fade) / 중배당 가치마(Value 2두) / 조건부 조커(Joker 0~1두)
+   - 장거리(1700m+) 55kg↑ 고부중 페널티, 마체중 급변(±12kg↑), 기수 업그레이드, 장구 교체 반영
 """
 
 import argparse
 import datetime as dt
 import math
 import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,14 +35,53 @@ from urllib.parse import unquote
 
 import requests
 
-# 공공데이터포털 한국마사회 Open API 엔드포인트
-KRA_ENTRY_SHEET_URL = "https://apis.data.go.kr/B551015/API26_2/entrySheet_2"        # 출전표 상세정보(15058677)
-KRA_RACE_RESULT_URL = "https://apis.data.go.kr/B551015/API214_1/RaceDetailResult_1"  # 경주별상세성적표(15089492)
+# ============================================================================
+# 공공데이터포털 한국마사회 Open API 엔드포인트 (총 9종)
+# ============================================================================
+KRA_ENTRY_SHEET_URL = "https://apis.data.go.kr/B551015/API26_2/entrySheet_2"          # 출전표 상세정보 (15058677)
+KRA_RACE_RESULT_URL = "https://apis.data.go.kr/B551015/API214_1/RaceDetailResult_1"   # 경주별상세성적표 (15089492)
+
+KRA_TRACK_STATUS_URL = "https://apis.data.go.kr/B551015/API43/trckCrsDat"             # 경주로현황자료관리 (15161578)
+KRA_CHULMA_INFO_URL = "https://apis.data.go.kr/B551015/API78/chulmainfo"              # 출전표정보 (15160316)
+KRA_TOTAL_RECORD_URL = "https://apis.data.go.kr/B551015/API27_1/totalRecord_1"        # 마필·기수·조교사 통산경주기록 (15058399)
+KRA_RIDING_TEST_URL = "https://apis.data.go.kr/B551015/API20_1/ridingTestResult_1"    # 주행심사 상세결과 (15056974)
+KRA_DIVIDEND_URL = "https://apis.data.go.kr/B551015/API160_1/integratedInfo_1"        # 확정배당율 통합 정보 (15058559)
+KRA_INJURY_FEAT_URL = "https://apis.data.go.kr/B551015/API149/rchrBrkdnPrdc"          # 경주마 부상예측 변수 목록 (15159633)
+KRA_JOCKEY_CHG_URL = "https://apis.data.go.kr/B551015/API48/jksubtInfo"               # 경마기수변경정보 (15173128)
 
 KST = dt.timezone(dt.timedelta(hours=9))
 MEET_NAMES = {1: "서울", 2: "제주", 3: "부경"}
 SYNC_HTTP_CHUNK_SIZE = 35  # Cloudflare D1 무료 플랜(호출당 50쿼리 제한) 안전 청크
 
+# 경마장×거리별 표준 기준 기록(초, 양호 주로 함수율 7% / 부담중량 54kg 기준)
+# 서울(1), 부경(3): 더러브렛 기준 / 제주(2): 제주마·한라마 특성 반영
+PAR_TIMES: Dict[int, Dict[int, float]] = {
+    1: {  # 서울
+        1000: 61.2, 1200: 74.0, 1300: 80.6, 1400: 87.3,
+        1600: 101.2, 1700: 109.6, 1800: 116.5, 1900: 123.5, 2000: 130.5, 2300: 151.5,
+    },
+    3: {  # 부경 (서울 대비 평균 0.4~0.8초 빠름)
+        1000: 60.6, 1200: 73.4, 1300: 80.0, 1400: 86.6,
+        1600: 100.4, 1700: 108.8, 1800: 115.6, 1900: 122.6, 2000: 129.5, 2200: 143.8,
+    },
+    2: {  # 제주
+        400: 30.5, 800: 63.5, 900: 71.8, 1000: 79.8,
+        1110: 89.0, 1200: 96.5, 1400: 114.0, 1610: 132.5, 1700: 140.5, 1800: 149.5,
+    },
+}
+
+_USE_WORKER_PROXY = False
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Connection": "close",
+}
+
+
+# ============================================================================
+# 기본 파싱·보정 유틸리티
+# ============================================================================
 
 def get_clean_service_key() -> str:
     """Encoding/Decoding 어느 키를 넣어도 이중 인코딩(%252B)을 방지합니다."""
@@ -42,7 +95,7 @@ def safe_float(val: Any, default: Optional[float] = None) -> Optional[float]:
     try:
         if val is None or str(val).strip() == "":
             return default
-        return float(val)
+        return float(str(val).replace(",", "").strip())
     except (TypeError, ValueError):
         return default
 
@@ -51,7 +104,7 @@ def safe_int(val: Any, default: int = 0) -> int:
     try:
         if val is None or str(val).strip() == "":
             return default
-        return int(float(val))
+        return int(float(str(val).replace(",", "").strip()))
     except (TypeError, ValueError):
         return default
 
@@ -81,16 +134,105 @@ def extract_first_float(row: Dict[str, Any], keys: List[str]) -> Optional[float]
     return None
 
 
-def parse_horse_weight(val: Any) -> Optional[float]:
-    """마체중 '485(+2)' 또는 '485' 문자열에서 순수 마체중(float)만 추출합니다."""
+def parse_horse_weight_with_diff(val: Any) -> Tuple[Optional[float], Optional[float]]:
+    """마체중 '485(+12)' 또는 '485(-6)' 문자열에서 (체중, 증감) 튜플을 추출합니다."""
     if val is None:
-        return None
+        return None, None
     s = str(val).strip()
     if not s:
-        return None
+        return None, None
     base_str = s.split("(")[0].strip()
     w = safe_float(base_str)
-    return w if (w is not None and w >= 250.0) else None
+    weight = w if (w is not None and w >= 200.0) else None
+    diff = None
+    m = re.search(r"\(([+-]?\d+(?:\.\d+)?)\)", s)
+    if m:
+        diff = safe_float(m.group(1))
+    return weight, diff
+
+
+def parse_moisture_from_track(track_str: Any) -> Optional[int]:
+    """주로 문자열 '다습(12%)' 또는 '포화(16%)'에서 정수 함수율(%)을 추출합니다."""
+    if not track_str:
+        return None
+    s = str(track_str)
+    m = re.search(r"(\d{1,2})\s*%", s)
+    if m:
+        return int(m.group(1))
+    if "불량" in s:
+        return 20
+    if "포화" in s:
+        return 16
+    if "다습" in s:
+        return 12
+    if "양호" in s:
+        return 7
+    if "건조" in s:
+        return 4
+    return None
+
+
+def moisture_to_label(moisture: int) -> str:
+    if moisture >= 20:
+        return f"불량({moisture}%)"
+    if moisture >= 15:
+        return f"포화({moisture}%)"
+    if moisture >= 10:
+        return f"다습({moisture}%)"
+    if moisture >= 6:
+        return f"양호({moisture}%)"
+    return f"건조({moisture}%)"
+
+
+def get_par_time(meet: int, dist: int) -> float:
+    """경마장×거리별 표준 기준 기록(초)을 선형 보간으로 반환합니다."""
+    table = PAR_TIMES.get(meet, PAR_TIMES[1])
+    if dist in table:
+        return table[dist]
+    dists = sorted(table.keys())
+    if dist <= dists[0]:
+        return table[dists[0]] * (dist / max(dists[0], 1))
+    if dist >= dists[-1]:
+        return table[dists[-1]] * (dist / max(dists[-1], 1))
+    for i in range(len(dists) - 1):
+        d1, d2 = dists[i], dists[i + 1]
+        if d1 <= dist <= d2:
+            ratio = (dist - d1) / (d2 - d1)
+            return table[d1] + (table[d2] - table[d1]) * ratio
+    return dist / 16.0
+
+
+def calc_speed_rating(
+    rc_time: Optional[float],
+    dist: int,
+    meet: int,
+    moisture: Optional[int] = None,
+    wg_budam: Optional[float] = None,
+) -> Optional[float]:
+    """
+    경마장·거리별 기준 기록 + 함수율(한국 모래주로 특성) + 부담중량 보정 스피드 지수.
+    - 기준 기록과 동일하면 90.0점, 0.1초 빠를 때마다 +0.4점 (상한 115.0, 하한 45.0).
+    - 한국 모래주로는 함수율이 높을수록 빨라지므로(양호 7% 대비 1%당 약 0.08초 단축),
+      함수율 높은 날 기록에는 소폭 시간 가산(+)해 공정 비교.
+    - 부담중량 54kg 기준 1kg 증량당 약 0.07초 불리하므로 소폭 보정.
+    """
+    if not rc_time or rc_time <= 10.0 or dist <= 0:
+        return None
+    par = get_par_time(meet, dist)
+    adj_time = rc_time
+
+    # 1) 주로 함수율 보정 (기준 7%, 거리 비례)
+    if moisture is not None:
+        dist_scale = dist / 1200.0
+        # 함수율이 높으면 빨라지므로 중립(7%) 환산 시 시간을 더해줌
+        adj_time += (moisture - 7) * 0.075 * dist_scale
+
+    # 2) 부담중량 보정 (54kg 기준, 무거울수록 유리하게 시간 차감)
+    if wg_budam is not None and 45.0 <= wg_budam <= 65.0:
+        adj_time -= (wg_budam - 54.0) * 0.065
+
+    raw_score = 90.0 + (par - adj_time) * 4.0
+    return round(max(45.0, min(115.0, raw_score)), 1)
 
 
 def calc_fair_probs(win_odds: List[Optional[float]], power: float = 1.15) -> List[float]:
@@ -106,33 +248,22 @@ def calc_fair_probs(win_odds: List[Optional[float]], power: float = 1.15) -> Lis
     return [round(p / total, 4) for p in raw_implied]
 
 
-_USE_WORKER_PROXY = False
-
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Connection": "close",
-}
+def eb_shrink_rate(wins: int, starts: int, prior_rate: float, prior_weight: float = 25.0) -> float:
+    """소표본 노이즈를 줄이는 Empirical Bayes 축소 승률/복승률(%)."""
+    return round(((wins + prior_rate * prior_weight) / max(starts + prior_weight, 1.0)) * 100.0, 1)
 
 
-def fetch_kra_api(
+# ============================================================================
+# KRA API 호출 (자동 페이지네이션 + Worker 프록시 자동 전환 + 안전 폴백)
+# ============================================================================
+
+def _http_get_kra(
     url: str,
-    rc_date: str,
-    meet: int,
-    service_key: str,
+    params: Dict[str, Any],
     worker_url: str = "",
     admin_key: str = "",
-) -> List[Dict[str, Any]]:
+) -> Dict[str, Any]:
     global _USE_WORKER_PROXY
-    params = {
-        "serviceKey": service_key,
-        "rc_date": rc_date,
-        "meet": str(meet),
-        "pageNo": "1",
-        "numOfRows": "300",
-        "_type": "json",
-    }
-
     resp = None
     if not _USE_WORKER_PROXY:
         last_err = None
@@ -142,7 +273,7 @@ def fetch_kra_api(
                 break
             except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
                 last_err = exc
-                print(f"[WARN] 직접 호출 실패 ({attempt + 1}/2) date={rc_date} meet={meet}: {exc}")
+                print(f"[WARN] 직접 호출 실패 ({attempt + 1}/2) url={url}: {exc}")
                 time.sleep(1.5)
         if resp is None:
             if worker_url and admin_key:
@@ -161,28 +292,304 @@ def fetch_kra_api(
         )
 
     if resp.status_code != 200:
-        preview = (resp.text or "")[:300].replace("\n", " ")
-        raise RuntimeError(f"KRA API HTTP {resp.status_code} (date={rc_date}, meet={meet}): {preview}")
+        preview = (resp.text or "")[:250].replace("\n", " ")
+        raise RuntimeError(f"KRA API HTTP {resp.status_code} ({url}): {preview}")
 
     try:
-        data = resp.json()
+        return resp.json()
     except ValueError as exc:
-        preview = (resp.text or "")[:300].replace("\n", " ")
-        raise RuntimeError(f"KRA API JSON 파싱 실패 (date={rc_date}, meet={meet}): {preview}") from exc
+        preview = (resp.text or "")[:250].replace("\n", " ")
+        raise RuntimeError(f"KRA API JSON 파싱 실패 ({url}): {preview}") from exc
 
-    header = data.get("response", {}).get("header", {})
-    result_code = str(header.get("resultCode") or "")
-    if result_code and result_code not in ("00", "0"):
-        raise RuntimeError(f"KRA API 오류코드 {result_code}: {header.get('resultMsg')}")
 
-    items = data.get("response", {}).get("body", {}).get("items", {})
-    if not items:
+def fetch_kra_api_paginated(
+    url: str,
+    extra_params: Dict[str, Any],
+    service_key: str,
+    worker_url: str = "",
+    admin_key: str = "",
+    num_of_rows: int = 300,
+    max_pages: int = 5,
+) -> List[Dict[str, Any]]:
+    """페이지네이션을 지원하는 범용 KRA Open API 조회 함수."""
+    all_items: List[Dict[str, Any]] = []
+    for page_no in range(1, max_pages + 1):
+        params = {
+            "serviceKey": service_key,
+            "pageNo": str(page_no),
+            "numOfRows": str(num_of_rows),
+            "_type": "json",
+        }
+        params.update(extra_params)
+
+        data = _http_get_kra(url, params, worker_url, admin_key)
+        header = data.get("response", {}).get("header", {})
+        result_code = str(header.get("resultCode") or "")
+        if result_code and result_code not in ("00", "0"):
+            raise RuntimeError(f"KRA API 오류코드 {result_code}: {header.get('resultMsg')}")
+
+        body = data.get("response", {}).get("body", {})
+        total_count = safe_int(body.get("totalCount"), 0)
+        items = body.get("items", {})
+        if not items:
+            break
+        item_list = items.get("item", [])
+        if isinstance(item_list, dict):
+            batch = [item_list]
+        elif isinstance(item_list, list):
+            batch = item_list
+        else:
+            batch = []
+
+        all_items.extend(batch)
+        if not batch or len(all_items) >= total_count or len(batch) < num_of_rows:
+            break
+    return all_items
+
+
+def fetch_kra_api(
+    url: str,
+    rc_date: str,
+    meet: int,
+    service_key: str,
+    worker_url: str = "",
+    admin_key: str = "",
+) -> List[Dict[str, Any]]:
+    return fetch_kra_api_paginated(
+        url,
+        {"rc_date": rc_date, "meet": str(meet)},
+        service_key,
+        worker_url,
+        admin_key,
+    )
+
+
+def fetch_kra_api_safe(
+    label: str,
+    url: str,
+    extra_params: Dict[str, Any],
+    service_key: str,
+    worker_url: str = "",
+    admin_key: str = "",
+    num_of_rows: int = 300,
+    max_pages: int = 3,
+) -> List[Dict[str, Any]]:
+    """보조/신규 API 호출용 안전 래퍼 (실패해도 전체 동기화를 중단하지 않음)."""
+    try:
+        return fetch_kra_api_paginated(
+            url, extra_params, service_key, worker_url, admin_key,
+            num_of_rows=num_of_rows, max_pages=max_pages,
+        )
+    except Exception as exc:
+        print(f"[WARN] 보조 API({label}) 조회 생략: {exc}")
         return []
-    item_list = items.get("item", [])
-    if isinstance(item_list, dict):
-        return [item_list]
-    return item_list if isinstance(item_list, list) else []
 
+
+# ============================================================================
+# 신규 7종 API 보강 데이터 수집기
+# ============================================================================
+
+def fetch_track_status(
+    rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str
+) -> Dict[str, Any]:
+    """15161578 경주로현황자료관리에서 당일 실제 함수율·모래두께를 조회합니다."""
+    rows = fetch_kra_api_safe(
+        f"경주로현황_{rc_date}_{meet}",
+        KRA_TRACK_STATUS_URL,
+        {"meet": str(meet), "rc_date": rc_date},
+        service_key, worker_url, admin_key,
+        num_of_rows=50, max_pages=1,
+    )
+    if not rows:
+        return {"moisture": None, "sandAvg": None, "sandDate": ""}
+
+    # 당일 날짜와 일치하는 가장 최신 측정 시각 행 선택
+    matched = [r for r in rows if str(r.get("measDate") or r.get("rcDate") or "").replace("-", "") == rc_date]
+    target = sorted(
+        matched or rows,
+        key=lambda x: (str(x.get("measDate") or ""), str(x.get("measTime") or "")),
+        reverse=True,
+    )[0]
+    moisture = safe_int(target.get("waterPercent"), -1)
+    return {
+        "moisture": moisture if 0 <= moisture <= 35 else None,
+        "sandAvg": safe_float(target.get("sandAvg")),
+        "sandDate": str(target.get("sandDate") or ""),
+    }
+
+
+def fetch_chulma_enrichment(
+    rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str
+) -> Dict[Tuple[int, str], Dict[str, Any]]:
+    """15160316 출전표정보에서 장구(+/-), 특이사항(취소/변경), 조교횟수, 출전주기를 수집합니다."""
+    rows = fetch_kra_api_safe(
+        f"출전표정보_{rc_date}_{meet}",
+        KRA_CHULMA_INFO_URL,
+        {"rccrs_cd": str(meet), "rc_date": rc_date},
+        service_key, worker_url, admin_key,
+        num_of_rows=300, max_pages=2,
+    )
+    enriched: Dict[Tuple[int, str], Dict[str, Any]] = {}
+    for row in rows:
+        rc_no = safe_int(row.get("rcNo") or row.get("rc_no"), 0)
+        hr_no = str(row.get("hrNo") or row.get("hr_no") or "").strip()
+        if rc_no <= 0 or not hr_no:
+            continue
+        equip = str(row.get("equipCrs") or row.get("hrTool") or "").strip()
+        spn = str(row.get("spn") or "").strip()
+        enriched[(rc_no, hr_no)] = {
+            "equip": equip,
+            "equipAdded": "+" in equip,
+            "equipRemoved": "-" in equip,
+            "spn": spn,
+            "scratched": any(k in spn for k in ("취소", "제외")),
+            "wgtIndec": safe_float(row.get("wgtIndec")),
+            "trainCount": safe_int(row.get("trngTcnt"), 0),
+            "ptinCycl": safe_int(row.get("ptinCycl"), 0),
+        }
+    return enriched
+
+
+def fetch_jockey_changes(
+    rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str
+) -> Dict[Tuple[int, int], Dict[str, Any]]:
+    """15173128 경마기수변경정보에서 당일 기수변경 내역을 (rc_no, gate) 키로 반환합니다."""
+    rows = fetch_kra_api_safe(
+        f"기수변경_{rc_date}_{meet}",
+        KRA_JOCKEY_CHG_URL,
+        {"meet": str(meet), "rc_date": rc_date},
+        service_key, worker_url, admin_key,
+        num_of_rows=100, max_pages=1,
+    )
+    changes: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for row in rows:
+        rc_no = safe_int(row.get("rcNo"), 0)
+        gate = safe_int(row.get("chulNo"), 0)
+        if rc_no > 0 and gate > 0:
+            changes[(rc_no, gate)] = {
+                "jkBef": str(row.get("jkBefNm") or "").strip(),
+                "jkAft": str(row.get("jkAftNm") or "").strip(),
+                "reason": str(row.get("reason") or "").strip(),
+            }
+    return changes
+
+
+def fetch_people_stats(
+    meet: int, service_key: str, worker_url: str, admin_key: str
+) -> Tuple[Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]:
+    """15058399 통산경주기록에서 기수(pr_gubun=3)·조교사(pr_gubun=2) 최근 1년/통산 성적을 로드합니다."""
+    jockey_stats: Dict[str, Dict[str, float]] = {}
+    trainer_stats: Dict[str, Dict[str, float]] = {}
+
+    for gubun, target_map in (("3", jockey_stats), ("2", trainer_stats)):
+        rows = fetch_kra_api_safe(
+            f"통산전적_m{meet}_g{gubun}",
+            KRA_TOTAL_RECORD_URL,
+            {"meet": str(meet), "pr_gubun": gubun},
+            service_key, worker_url, admin_key,
+            num_of_rows=200, max_pages=2,
+        )
+        for row in rows:
+            name = str(
+                row.get("jkName") or row.get("trName") or row.get("prName") or row.get("name") or ""
+            ).strip()
+            if not name:
+                continue
+            # 최근 1년 우선, 없으면 통산 사용
+            starts_y = safe_int(row.get("rcCntY") or row.get("rcCntT"), 0)
+            ord1_y = safe_int(row.get("ord1CntY") or row.get("ord1CntT"), 0)
+            ord2_y = safe_int(row.get("ord2CntY") or row.get("ord2CntT"), 0)
+            ord3_y = safe_int(row.get("ord3CntY") or row.get("ord3CntT"), 0)
+            win_rate = eb_shrink_rate(ord1_y, starts_y, prior_rate=0.095, prior_weight=30.0)
+            place_rate = eb_shrink_rate(ord1_y + ord2_y, starts_y, prior_rate=0.19, prior_weight=30.0)
+            show_rate = eb_shrink_rate(ord1_y + ord2_y + ord3_y, starts_y, prior_rate=0.285, prior_weight=30.0)
+            target_map[name] = {
+                "starts": starts_y,
+                "winRate": win_rate,
+                "placeRate": place_rate,
+                "showRate": show_rate,
+            }
+    return jockey_stats, trainer_stats
+
+
+def fetch_recent_trials(
+    meet: int, rc_date: str, service_key: str, worker_url: str, admin_key: str
+) -> Dict[str, Dict[str, Any]]:
+    """15056974 주행심사 상세결과에서 최근 주행심사 합격 기록을 마번(hrNo)별로 매핑합니다."""
+    rc_month = rc_date[:6]
+    # 당월 + 직전월 주행심사 조회 (신마/휴양마 커버)
+    cur_dt = dt.datetime.strptime(rc_date, "%Y%m%d").date()
+    prev_month = (cur_dt.replace(day=1) - dt.timedelta(days=1)).strftime("%Y%m")
+
+    trial_map: Dict[str, Dict[str, Any]] = {}
+    for ym in (prev_month, rc_month):
+        rows = fetch_kra_api_safe(
+            f"주행심사_m{meet}_{ym}",
+            KRA_RIDING_TEST_URL,
+            {"meet": str(meet), "rc_month": ym},
+            service_key, worker_url, admin_key,
+            num_of_rows=300, max_pages=2,
+        )
+        for row in rows:
+            hr_no = str(row.get("hrNo") or "").strip()
+            if not hr_no:
+                continue
+            judge = str(row.get("trJudge") or row.get("judge") or "").strip()
+            if "불합격" in judge:
+                continue
+            rc_time = parse_race_time(row.get("rcTime"))
+            dist = safe_int(row.get("rcDist"), 1000) or 1000
+            t_date = str(row.get("trDate") or row.get("rcDate") or "").strip()
+            if not rc_time:
+                continue
+            moisture = parse_moisture_from_track(row.get("track"))
+            t_spd = calc_speed_rating(rc_time, dist, meet, moisture=moisture, wg_budam=54.0)
+            prev = trial_map.get(hr_no)
+            if not prev or t_date >= prev.get("date", ""):
+                trial_map[hr_no] = {
+                    "date": t_date,
+                    "dist": dist,
+                    "rcTime": rc_time,
+                    "speed": t_spd,
+                    "judge": judge,
+                }
+    return trial_map
+
+
+def fetch_dividends(
+    rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str
+) -> Dict[int, Dict[str, Any]]:
+    """15058559 확정배당율 통합 정보에서 경주별 승식 확정배당을 수집합니다."""
+    rows = fetch_kra_api_safe(
+        f"확정배당_{rc_date}_{meet}",
+        KRA_DIVIDEND_URL,
+        {"meet": str(meet), "rc_date": rc_date},
+        service_key, worker_url, admin_key,
+        num_of_rows=300, max_pages=2,
+    )
+    div_map: Dict[int, Dict[str, Any]] = {}
+    for row in rows:
+        rc_no = safe_int(row.get("rcNo"), 0)
+        if rc_no <= 0:
+            continue
+        pool = str(row.get("pool") or row.get("betType") or "").strip().upper()
+        rate = safe_float(row.get("div") or row.get("dividend") or row.get("winOdds"))
+        if not pool or rate is None:
+            continue
+        bucket = div_map.setdefault(rc_no, {})
+        entry = {
+            "rate": rate,
+            "chulNo1": safe_int(row.get("chulNo1") or row.get("chulNo"), 0),
+            "chulNo2": safe_int(row.get("chulNo2"), 0),
+            "chulNo3": safe_int(row.get("chulNo3"), 0),
+        }
+        bucket.setdefault(pool, []).append(entry)
+    return div_map
+
+
+# ============================================================================
+# Worker 통신
+# ============================================================================
 
 def fetch_batch_history(
     worker_url: str, admin_key: str, hr_nos: List[str], limit_per_horse: int = 6
@@ -224,10 +631,7 @@ def push_sync_to_worker(
     horses: List[Dict[str, Any]],
     horse_runs: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """
-    Cloudflare D1 무료 플랜의 'Worker 1회 호출당 50쿼리 제한'을 절대 넘지 않도록
-    races / horses / horse_runs를 각각 SYNC_HTTP_CHUNK_SIZE(35건)씩 쪼개어 순차 전송합니다.
-    """
+    """D1 무료 플랜 50쿼리/호출 제한 방어를 위해 35건씩 순차 전송합니다."""
     endpoint = f"{worker_url.rstrip('/')}/api/admin/sync"
     totals = {"ok": True, "calls": 0, "upserted_races": 0, "upserted_horses": 0, "upserted_horse_runs": 0}
 
@@ -254,54 +658,260 @@ def get_target_dates(mode: str, explicit_date: Optional[str]) -> List[str]:
         return [explicit_date.strip()]
     today = dt.datetime.now(KST).date()
     if mode == "full":
-        # 목/금 실행 기준: 당일 + 향후 3일치(금·토·일) 일괄 수집
         return [(today + dt.timedelta(days=offset)).strftime("%Y%m%d") for offset in (0, 1, 2, 3)]
     if mode == "results":
-        # 일요일 밤 실행 기준: 금(-2)·토(-1)·일(0) 3일치 성적 누락 없이 일괄 누적
         return [(today - dt.timedelta(days=offset)).strftime("%Y%m%d") for offset in (2, 1, 0)]
     return [today.strftime("%Y%m%d")]
 
 
-def eval_horse_6axes(runner: Dict[str, Any]) -> Dict[str, Any]:
-    """개별 마필 6축 변수 판정 (2축 중첩=주의, 3축 이상=경고)"""
+# ============================================================================
+# 6축 변수 진단 & 3계층 역할 자동 판별 엔진
+# ============================================================================
+
+def eval_horse_6axes(runner: Dict[str, Any], dist: int) -> Dict[str, Any]:
+    """개별 마필 6축 변수 판정 (2축=주의, 3축 이상=경고)."""
     reasons: List[str] = []
     if runner["pai"] <= -4.0:
         reasons.append(f"전개·경합 손실 ({runner['pai']:+.1f})")
-    if runner["fsi"] < 97.5:
+    if runner["fsi"] < 97.0:
         reasons.append(f"막판 방전 위험 ({runner['fsi']:.1f}%)")
     if runner["sos"] <= -2.0:
         reasons.append(f"약편성 거품 ({runner['sos']:+.1f})")
     if runner["gpb"] <= -2.5:
         reasons.append(f"게이트·주로 불리 ({runner['gpb']:+.1f}%)")
-    if runner["bfiLevel"] == "warn":
-        reasons.append(f"컨디션·피로 변수 ({runner['bfi']})")
-    if runner["wis"] < 0 or runner.get("jockeyChanged"):
-        reasons.append("조교 감소/기수 교체")
+
+    # 장거리(1700m+) 55kg↑ 고부중 또는 컨디션 피로 경고
+    high_weight_long = (dist >= 1700 and runner["weight"] >= 55.0)
+    if runner["bfiLevel"] == "warn" or high_weight_long:
+        tags = []
+        if runner["bfiLevel"] == "warn":
+            tags.append(runner["bfi"])
+        if high_weight_long:
+            tags.append(f"장거리 고부중({runner['weight']:.1f}kg)")
+        reasons.append(f"컨디션·부중 변수 ({', '.join(tags)})")
+
+    if runner["wis"] < 0 or (runner.get("jockeyChanged") and runner.get("jockeyUpgrade", 0.0) <= 0.0):
+        reasons.append("조교 감소/기수 약화 교체")
 
     level = "warning" if len(reasons) >= 3 else ("watch" if len(reasons) >= 2 else "none")
     return {"level": level, "count": len(reasons), "reasons": reasons}
 
 
 def eval_race_6axes(runners: List[Dict[str, Any]], track_moisture: int) -> Dict[str, Any]:
-    """경주 전체 6축 변수 판정 (2~3축 중첩=주의, 4축 이상=경고)"""
-    front_loss = sum(1 for r in runners if r["pai"] <= -4.0)
-    fatigue_cnt = sum(1 for r in runners if r["bfiLevel"] == "warn")
-    jockey_chg = sum(1 for r in runners if r.get("jockeyChanged"))
-    top3_tasf = sorted([r["tasf"] for r in runners], reverse=True)[:3]
+    """경주 전체 6축 변수 판정 (2~3축=주의, 4축 이상=경고)."""
+    active_runners = [r for r in runners if not r.get("scratched")]
+    front_loss = sum(1 for r in active_runners if r["pai"] <= -4.0)
+    fatigue_cnt = sum(1 for r in active_runners if r["bfiLevel"] == "warn")
+    jockey_equip_chg = sum(1 for r in active_runners if r.get("jockeyChanged") or r.get("equipAdded"))
+    top3_tasf = sorted([r["tasf"] for r in active_runners], reverse=True)[:3]
     tasf_gap = round(top3_tasf[0] - top3_tasf[-1], 1) if len(top3_tasf) == 3 else 9.9
 
     axes = [
         {"id": "① 선행 경합·전개 붕괴", "active": front_loss >= 3, "desc": f"초반 전개 손실 마필 {front_loss}두"},
-        {"id": "② 거리·등급 급변", "active": any(r.get("distChange") for r in runners), "desc": "해당 거리 첫 도전·급연장 마필 포함"},
-        {"id": "③ 컨디션·피로 반동", "active": fatigue_cnt >= 2, "desc": f"피로반동·과열 주의 마필 {fatigue_cnt}두"},
-        {"id": "④ 기수·장구 교체", "active": jockey_chg >= 2, "desc": f"기수 교체 마필 {jockey_chg}두"},
-        {"id": "⑤ 주로·날씨 변수", "active": track_moisture >= 12, "desc": f"주로 함수율 {track_moisture}% (변동 구간)"},
-        {"id": "⑥ 상위권 체급 초접전", "active": tasf_gap <= 4.0, "desc": f"1~3위 보정스피드 격차 {tasf_gap}점"},
+        {"id": "② 거리·등급 급변", "active": any(r.get("distChange") for r in active_runners), "desc": "해당 거리 급변(±200m↑) 마필 포함"},
+        {"id": "③ 컨디션·피로 반동", "active": fatigue_cnt >= 2, "desc": f"피로반동·과열·휴양 주의 마필 {fatigue_cnt}두"},
+        {"id": "④ 기수·장구 교체", "active": jockey_equip_chg >= 2, "desc": f"기수 교체·신규 장구 마필 {jockey_equip_chg}두"},
+        {"id": "⑤ 주로·날씨 변수", "active": track_moisture >= 12 or track_moisture <= 4, "desc": f"주로 함수율 {track_moisture}% ({moisture_to_label(track_moisture)})"},
+        {"id": "⑥ 상위권 체급 초접전", "active": tasf_gap <= 3.5, "desc": f"1~3위 보정스피드 격차 {tasf_gap}점"},
     ]
     active_cnt = sum(1 for a in axes if a["active"])
     level = "warning" if active_cnt >= 4 else ("watch" if active_cnt >= 2 else "none")
     return {"level": level, "activeCount": active_cnt, "axes": axes}
 
+
+def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    3계층 역할 자동 판별:
+    - core (진짜 축 1~2두): 모델 승률 상위 + 6축 경고 없음 + 장거리 고부중 결함 없음
+    - fade (위험 인기마 0~2두): 레이팅/스피드 상위권(대중 인기 예상)이나 6축 경고·장거리 고부중·과열 결함 보유
+    - value (중배당 가치마 2두): 1순위 축 외 전개·주로·조교·경량·장구·기수 업그레이드 가점이 높은 핵심 복병
+    - joker (조건부 조커 0~1두): 하위권 중 명확한 이변 트리거(단독선행·최상위 조교·신규장구·초경량) 보유 시만 배정
+    """
+    active = [r for r in runners if not r.get("scratched")]
+    for r in runners:
+        r["tier"] = "normal"
+        r["tierLabel"] = ""
+        r["tierReason"] = ""
+
+    if len(active) < 4:
+        return {
+            "mode": "PASS",
+            "reason": "출전 두수 부족",
+            "coreGates": [],
+            "fadeGates": [],
+            "valueGates": [],
+            "jokerGates": [],
+            "recommendedCombos": [],
+        }
+
+    # 대중 인기 근사 순위 (레이팅 + 원시 tasf 기준)
+    pop_sorted = sorted(active, key=lambda x: (x["rating"], x["tasf"]), reverse=True)
+    pop_rank = {r["gate"]: idx + 1 for idx, r in enumerate(pop_sorted)}
+
+    # 모델 승률 순위
+    prob_sorted = sorted(active, key=lambda x: (x["fairWinPct"], x["tasf"]), reverse=True)
+
+    # 1) 위험 인기마(Fade) 먼저 식별: 인기 예상 1~3위 중 심각한 약점 보유
+    fade_list: List[Dict[str, Any]] = []
+    for r in pop_sorted[:3]:
+        bad_flags = []
+        if r["risk"]["level"] == "warning":
+            bad_flags.append(f"경고({r['risk']['count']}축)")
+        if dist >= 1700 and r["weight"] >= 55.5:
+            bad_flags.append(f"장거리 {r['weight']:.1f}kg 고부중")
+        if r["pai"] <= -4.5 and r["gpb"] <= -2.0:
+            bad_flags.append("외곽 선행 경합")
+        if r["bfi"] in ("피로반동", "피로누적", "과열주의"):
+            bad_flags.append(r["bfi"])
+        if len(bad_flags) >= 2 or (r["risk"]["level"] == "warning" and r["fairWinPct"] < prob_sorted[0]["fairWinPct"] * 0.72):
+            r["tier"] = "fade"
+            r["tierLabel"] = "위험인기"
+            r["tierReason"] = " · ".join(bad_flags[:2])
+            fade_list.append(r)
+
+    fade_gates = {r["gate"] for r in fade_list}
+
+    # 2) 진짜 축(Core): 모델 승률 상위 중 Fade가 아니고 경고 없는 말 (1두 원칙, 박빙 시 최대 2두)
+    core_candidates = [
+        r for r in prob_sorted
+        if r["gate"] not in fade_gates and r["risk"]["level"] != "warning"
+    ]
+    if not core_candidates:
+        core_candidates = [r for r in prob_sorted if r["gate"] not in fade_gates] or prob_sorted[:1]
+
+    core_list: List[Dict[str, Any]] = [core_candidates[0]]
+    core_candidates[0]["tier"] = "core"
+    core_candidates[0]["tierLabel"] = "진짜축"
+    core_candidates[0]["tierReason"] = f"공정승률 {core_candidates[0]['fairWinPct']:.1f}% · 결함 최소"
+
+    if len(core_candidates) >= 2:
+        gap = core_candidates[0]["fairWinPct"] - core_candidates[1]["fairWinPct"]
+        if gap <= 2.5 and core_candidates[1]["fairWinPct"] >= 14.0:
+            core_list.append(core_candidates[1])
+            core_candidates[1]["tier"] = "core"
+            core_candidates[1]["tierLabel"] = "보조축"
+            core_candidates[1]["tierReason"] = f"1위와 박빙({core_candidates[1]['fairWinPct']:.1f}%)"
+
+    used_gates = {r["gate"] for r in core_list} | fade_gates
+
+    # 3) 중배당 가치마(Value, 최대 2두): Core/Fade 제외 중 가치 점수(복병 요소 + 공정승률) 최상위 2두
+    def value_score(r: Dict[str, Any]) -> float:
+        s = r["fairWinPct"] * 1.1
+        # 인기 예상 순위 대비 모델 순위가 더 높으면(과소평가) 가산
+        model_rank = prob_sorted.index(r) + 1
+        s += max(0, pop_rank.get(r["gate"], 6) - model_rank) * 2.2
+        if r["pai"] >= 2.0:
+            s += 3.0
+        if r["gpb"] >= 1.5:
+            s += 2.0
+        if dist >= 1700 and r["weight"] <= 54.0:
+            s += 3.0
+        if r.get("equipAdded"):
+            s += 2.5
+        if r.get("jockeyUpgrade", 0.0) >= 3.0:
+            s += 2.5
+        if r["wis"] >= 10:
+            s += 2.0
+        if r["risk"]["level"] == "warning":
+            s -= 5.0
+        return s
+
+    val_pool = [r for r in active if r["gate"] not in used_gates and r["fairWinPct"] >= 4.0]
+    val_pool.sort(key=value_score, reverse=True)
+    value_list = val_pool[:2]
+    for r in value_list:
+        reasons = []
+        if dist >= 1700 and r["weight"] <= 54.0:
+            reasons.append(f"경량 {r['weight']:.1f}kg")
+        if r["pai"] >= 2.0:
+            reasons.append(f"전개이득({r['pai']:+.1f})")
+        if r.get("equipAdded"):
+            reasons.append(f"신규장구({r['equip']})")
+        if r.get("jockeyUpgrade", 0.0) >= 3.0:
+            reasons.append("기수업그레이드")
+        if r["wis"] >= 10:
+            reasons.append(f"조교상승({r['wis']:+d})")
+        if not reasons:
+            reasons.append(f"공정승률 {r['fairWinPct']:.1f}% 과소평가")
+        r["tier"] = "value"
+        r["tierLabel"] = "중배당가치"
+        r["tierReason"] = " · ".join(reasons[:2])
+        used_gates.add(r["gate"])
+
+    # 4) 조건부 조커(Joker, 0~1두): 명확한 이변 트리거가 있을 때만 배정
+    joker_list: List[Dict[str, Any]] = []
+    max_train = max((r.get("trainCount", 0) for r in active), default=0)
+    joker_candidates: List[Tuple[float, Dict[str, Any], List[str]]] = []
+    for r in active:
+        if r["gate"] in used_gates:
+            continue
+        triggers = []
+        if r["pai"] >= 4.5:
+            triggers.append("단독선행/추입폭발")
+        if r.get("equipAdded"):
+            triggers.append(f"신규장구({r['equip']})")
+        if max_train >= 12 and r.get("trainCount", 0) >= max_train - 2:
+            triggers.append(f"조교상위({r['trainCount']}회)")
+        if r["weight"] <= 52.5 and r["gpb"] >= 1.2:
+            triggers.append(f"초경량({r['weight']:.1f}kg)+안쪽게이트")
+        if r.get("jockeyUpgrade", 0.0) >= 4.5:
+            triggers.append("강기수교체")
+        if triggers and r["fairWinPct"] >= 2.5:
+            joker_candidates.append((len(triggers) * 5.0 + r["fairWinPct"], r, triggers))
+
+    if joker_candidates:
+        joker_candidates.sort(key=lambda x: x[0], reverse=True)
+        _, jk, trgs = joker_candidates[0]
+        jk["tier"] = "joker"
+        jk["tierLabel"] = "이변조커"
+        jk["tierReason"] = " · ".join(trgs[:2])
+        joker_list.append(jk)
+
+    # 5) 3~4조합 초압축 마킹표 & Go/Pass 판정
+    core_gates = [r["gate"] for r in core_list]
+    value_gates = [r["gate"] for r in value_list]
+    joker_gates = [r["gate"] for r in joker_list]
+    fade_gate_list = [r["gate"] for r in fade_list]
+
+    combos: List[str] = []
+    main_core = core_gates[0]
+    for g in value_gates:
+        combos.append(f"{main_core}-{g}")
+    for g in joker_gates:
+        combos.append(f"{main_core}-{g}")
+    if len(core_gates) >= 2 and len(combos) < 4:
+        combos.append(f"{core_gates[0]}-{core_gates[1]}")
+    elif len(value_gates) == 2 and fade_gate_list and len(combos) < 4:
+        combos.append(f"{value_gates[0]}-{value_gates[1]}")
+
+    # Go / Pass 판정
+    top_prob = prob_sorted[0]["fairWinPct"]
+    has_debut_heavy = sum(1 for r in active if not r["recent5"]) >= len(active) * 0.6
+    if has_debut_heavy:
+        mode, reason = "PASS", "미출전 신마 비중 과다(데이터 부족)"
+    elif top_prob >= 42.0 and not fade_gate_list:
+        mode, reason = "PASS", "초저배당 압도적 1강(기대가치 부족)"
+    elif volatility["level"] == "warning" and not core_list:
+        mode, reason = "PASS", "초혼전 변수 경고(축마 부재)"
+    elif fade_gate_list:
+        mode, reason = "GO", f"위험 인기마({','.join(map(str, fade_gate_list))}번) 포착 — 중·고배당 승부"
+    else:
+        mode, reason = "GO", f"{main_core}번 진짜축 중심 {len(combos)}조합 압축 승부"
+
+    return {
+        "mode": mode,
+        "reason": reason,
+        "coreGates": core_gates,
+        "fadeGates": fade_gate_list,
+        "valueGates": value_gates,
+        "jokerGates": joker_gates,
+        "recommendedCombos": combos[:4],
+    }
+
+
+# ============================================================================
+# 경주 페이로드 조립 (8대 지표 + 6축 변수 + 공정승률 + 3계층)
+# ============================================================================
 
 def build_race_payload(
     rc_date: str,
@@ -309,119 +919,180 @@ def build_race_payload(
     rc_no: int,
     runners: List[Dict[str, Any]],
     history_map: Dict[str, List[Dict[str, Any]]],
-    track_moisture: int = 6,
+    track_info: Optional[Dict[str, Any]] = None,
+    chulma_map: Optional[Dict[Tuple[int, str], Dict[str, Any]]] = None,
+    jockey_chg_map: Optional[Dict[Tuple[int, int], Dict[str, Any]]] = None,
+    jockey_stats: Optional[Dict[str, Dict[str, float]]] = None,
+    trainer_stats: Optional[Dict[str, Dict[str, float]]] = None,
+    trial_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """1경주 분량의 8대 지표 + 개별/경주 6축 변수 + 예상승률/공정배당 JSON을 조립합니다."""
+    """1경주 분량의 8대 지표 + 6축 변수 + 3계층 전략 JSON을 조립합니다."""
     race_id = f"{rc_date}_{meet}_{rc_no}"
     first = runners[0] if runners else {}
     dist = safe_int(first.get("rcDist"), 0)
     grade = str(first.get("rank") or "")
 
+    t_info = track_info or {}
+    track_moisture = t_info.get("moisture")
+    if track_moisture is None:
+        track_moisture = parse_moisture_from_track(first.get("track")) or 7
+    cond_label = moisture_to_label(track_moisture)
+
+    chulma_map = chulma_map or {}
+    jockey_chg_map = jockey_chg_map or {}
+    jockey_stats = jockey_stats or {}
+    trainer_stats = trainer_stats or {}
+    trial_map = trial_map or {}
+
+    # 1차 패스: 과거 기록이 있는 말들의 스피드 중앙값·레이팅 평균 계산 (신마 보정 기준점)
+    known_tasfs: List[float] = []
+    ratings_all: List[int] = []
+    for r in runners:
+        hr_no = str(r.get("hrNo") or "").strip()
+        rt = safe_int(r.get("rating"), 0)
+        if rt > 0:
+            ratings_all.append(rt)
+        past = history_map.get(hr_no, [])
+        spds = _compute_past_speeds(past, meet)
+        if spds:
+            known_tasfs.append(_recency_weighted_tasf(spds))
+
+    known_tasfs.sort()
+    race_median_tasf = known_tasfs[len(known_tasfs) // 2] if known_tasfs else 84.0
+    race_avg_rating = (sum(ratings_all) / len(ratings_all)) if ratings_all else 0.0
+
+    # 조교 횟수 경주 평균 (15160316 기반)
+    train_counts_race = [
+        chulma_map.get((rc_no, str(r.get("hrNo") or "").strip()), {}).get("trainCount", 0)
+        for r in runners
+    ]
+    valid_trains = [t for t in train_counts_race if t > 0]
+    avg_train_count = (sum(valid_trains) / len(valid_trains)) if valid_trains else 0.0
+
     scored: List[Dict[str, Any]] = []
     for idx, r in enumerate(runners):
         hr_no = str(r.get("hrNo") or "").strip()
+        gate_num = safe_int(r.get("chulNo"), idx + 1)
         past = history_map.get(hr_no, [])
-        valid_speeds = [safe_float(x.get("speed_rating")) for x in past if safe_float(x.get("speed_rating")) is not None]
-        tasf = round(sum(valid_speeds[:3]) / len(valid_speeds[:3]), 1) if valid_speeds else 75.0
+        extra = chulma_map.get((rc_no, hr_no), {})
+        jk_chg = jockey_chg_map.get((rc_no, gate_num), {})
 
+        # ① 보정스피드(TASF): 경마장·거리·함수율·부중 보정 + 최근성 가중
+        valid_speeds = _compute_past_speeds(past, meet)
+        trial = trial_map.get(hr_no)
+        rating_val = safe_int(r.get("rating"), 0)
+
+        if valid_speeds:
+            tasf = _recency_weighted_tasf(valid_speeds)
+            tasf_source = "race"
+        elif trial and trial.get("speed") is not None:
+            # 신마·휴양마 주행심사 기록 반영 (실전 대비 보수적 -3.0점 할인)
+            tasf = round(max(65.0, min(98.0, trial["speed"] - 3.0)), 1)
+            tasf_source = "trial"
+        else:
+            # 기록 없는 신마: 경주 중앙값 - 2.2 + 레이팅 편차 보정 (기존 75.0 붕괴 해결)
+            rt_adj = (rating_val - race_avg_rating) * 0.12 if (rating_val > 0 and race_avg_rating > 0) else 0.0
+            tasf = round(max(68.0, min(94.0, race_median_tasf - 2.2 + rt_adj)), 1)
+            tasf_source = "prior"
+
+        # 부담중량 & 마체중
         wg_budam = safe_float(r.get("wgBudam"), 54.0) or 54.0
         wg_hr = safe_float(past[0].get("wg_hr"), 480.0) if past else 480.0
-        wbr = round((wg_budam / max(wg_hr, 350.0)) * 100.0, 1)
+        wbr = round((wg_budam / max(wg_hr, 320.0)) * 100.0, 1)
+
         prev_dist = safe_int(past[0].get("dist"), dist) if past else dist
         dist_change = abs(dist - prev_dist) >= 200
 
-        # 직전 경주 기수와 현재 기수 비교로 실제 기수 교체 판정
-        cur_jockey = str(r.get("jkName") or "").strip()
-        prev_jockey = str(past[0].get("jockey") or "").strip() if past else ""
-        jockey_changed = bool(prev_jockey and cur_jockey and prev_jockey != cur_jockey)
+        # 기수·조교사 성적 및 기수 업그레이드
+        cur_jockey = jk_chg.get("jkAft") or str(r.get("jkName") or "").strip()
+        prev_jockey = jk_chg.get("jkBef") or (str(past[0].get("jockey") or "").strip() if past else "")
+        jockey_changed = bool(jk_chg) or bool(prev_jockey and cur_jockey and prev_jockey != cur_jockey)
+        trainer_name = str(r.get("trName") or "").strip()
 
-        gate_num = safe_int(r.get("chulNo"), idx + 1)
-        s1f_vals = [safe_float(x.get("s1f")) for x in past if safe_float(x.get("s1f")) is not None and (safe_float(x.get("s1f")) or 0) > 5.0]
-        g3f_vals = [safe_float(x.get("g3f")) for x in past if safe_float(x.get("g3f")) is not None and (safe_float(x.get("g3f")) or 0) > 20.0]
-        avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else 13.8
-        avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else 38.5
-        style = "선행" if avg_s1f <= 13.6 else ("선입" if avg_s1f <= 14.1 else "추입")
-        fsi = round((38.5 / max(avg_g3f, 33.0)) * 100.0, 1)
+        cur_jk_st = jockey_stats.get(cur_jockey, {})
+        prev_jk_st = jockey_stats.get(prev_jockey, {})
+        tr_st = trainer_stats.get(trainer_name, {})
+        jk_win = cur_jk_st.get("winRate", 9.5)
+        jk_plc = cur_jk_st.get("placeRate", 19.0)
+        tr_plc = tr_st.get("placeRate", 19.0)
+        prev_jk_plc = prev_jk_st.get("placeRate", 19.0) if prev_jockey else jk_plc
+        jockey_upgrade = round(jk_plc - prev_jk_plc, 1) if jockey_changed else 0.0
 
-        # ④ 직전편성(SOS): 직전 착순 대비 스피드 괴리 + 레이팅 보정
+        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — 상한 포화 해제 + 초반대비 보정
+        s1f_vals = [safe_float(x.get("s1f")) for x in past if (safe_float(x.get("s1f")) or 0) > 5.0]
+        g3f_vals = [safe_float(x.get("g3f")) for x in past if (safe_float(x.get("g3f")) or 0) > 20.0]
+        avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (14.6 if meet == 2 else 13.8)
+        avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (41.0 if meet == 2 else 38.5)
+
+        s1f_fast_cut = 14.3 if meet == 2 else 13.6
+        s1f_mid_cut = 14.9 if meet == 2 else 14.1
+        style = "선행" if avg_s1f <= s1f_fast_cut else ("선입" if avg_s1f <= s1f_mid_cut else "추입")
+
+        base_g3f = 41.0 if meet == 2 else 38.5
+        # 막판 600m 절대 속도 + 초반 빠르게 뛰고도 버틴 보너스
+        pace_hold_bonus = max(-1.5, min(2.0, (s1f_mid_cut - avg_s1f) * 1.2))
+        fsi = round(((base_g3f / max(avg_g3f, 30.5)) * 100.0) + pace_hold_bonus, 1)
+        fsi = max(84.0, min(118.0, fsi))
+
+        # ④ 직전편성(SOS)
         sos = 0.0
         if past and valid_speeds:
             last_ord = safe_int(past[0].get("ord"), 5)
             last_spd = valid_speeds[0]
-            # 상위 착순인데 스피드가 낮으면 약편성 거품(-), 중하위 착순인데 스피드가 높으면 강편성(+)
-            expected_spd = 96.0 - (min(last_ord, 10) - 1) * 1.8
+            expected_spd = 93.0 - (min(last_ord, 10) - 1) * 1.6
             sos = round(max(-6.0, min(6.5, (last_spd - expected_spd) * 0.45)), 1)
 
-        # ⑤ 게이트·주로(GPB): 거리·게이트·각질 조합 유불리
-        if dist <= 1200:
-            if gate_num <= 4:
-                gpb = 2.4 if style == "선행" else 1.2
-            elif gate_num >= 9:
-                gpb = -3.2 if style == "선행" else -1.4
-            else:
-                gpb = 0.2
-        else:
-            if gate_num <= 4:
-                gpb = 1.8 if style in ("선행", "선입") else 0.8
-            elif gate_num >= 10:
-                gpb = -2.8 if style == "선행" else -0.6
-            else:
-                gpb = 0.0
-        if track_moisture >= 12 and style == "선행" and gate_num <= 5:
-            gpb = round(gpb + 1.2, 1)
+        # ⑤ 게이트·주로(GPB): 경마장(서울/부경) + 실제 함수율 반영
+        gpb = _calc_gpb(meet, dist, gate_num, style, track_moisture)
 
-        # ⑦ 컨디션주기(BFI): 출주 간격 + 최근 스피드 추이 기반
-        bfi = "보합세"
-        bfi_level = "mid"
-        days_since = None
-        if past and past[0].get("rc_date"):
-            try:
-                cur_d = dt.datetime.strptime(rc_date, "%Y%m%d").date()
-                prev_d = dt.datetime.strptime(str(past[0]["rc_date"]), "%Y%m%d").date()
-                days_since = (cur_d - prev_d).days
-            except ValueError:
-                days_since = None
+        # ⑦ 컨디션주기(BFI): 1전마 피로반동 오탐 버그 수정 (len(valid_speeds) >= 2 필수)
+        bfi, bfi_level, days_since = _calc_bfi(rc_date, past, valid_speeds, extra.get("ptinCycl", 0))
 
-        if days_since is not None:
-            if days_since >= 65:
-                bfi, bfi_level = "휴양복귀", "warn"
-            elif days_since <= 21 and valid_speeds and valid_speeds[0] >= max(valid_speeds):
-                bfi, bfi_level = "피로반동", "warn"
-            elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 2.5 and 24 <= days_since <= 56:
-                bfi, bfi_level = "상승피크", "good"
-            elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 1.0:
-                bfi, bfi_level = "상승세", "good"
-            elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) <= -3.0:
-                bfi, bfi_level = "피로누적", "warn"
-            elif days_since <= 18:
-                bfi, bfi_level = "과열주의", "warn"
-
-        # ⑧ 조교·컨디션 모멘텀(WIS): 최근 2전 스피드 상승률 + 출주 리듬 기반
-        wis = 0
+        # ⑧ 조교강도(WIS): 실제 조교횟수(15160316) 우선 + 최근 스피드 모멘텀 결합
+        train_cnt = extra.get("trainCount", 0)
+        wis_speed = 0.0
         if len(valid_speeds) >= 2:
-            wis = int(round(max(-25, min(40, (valid_speeds[0] - valid_speeds[1]) * 4.5))))
+            wis_speed = max(-18.0, min(24.0, (valid_speeds[0] - valid_speeds[1]) * 3.5))
         elif bfi_level == "warn":
-            wis = -10
+            wis_speed = -8.0
+
+        wis_train = 0.0
+        if train_cnt > 0 and avg_train_count > 0:
+            wis_train = max(-15.0, min(20.0, ((train_cnt - avg_train_count) / max(avg_train_count, 1.0)) * 25.0))
+        wis = int(round(max(-25.0, min(40.0, wis_train * 0.6 + wis_speed * 0.7 if train_cnt > 0 else wis_speed))))
 
         runner_obj = {
             "gate": gate_num,
             "hrNo": hr_no,
             "name": str(r.get("hrName") or ""),
             "style": style,
-            "rating": safe_int(r.get("rating"), 0),
+            "rating": rating_val,
             "weight": wg_budam,
+            "wgtIndec": extra.get("wgtIndec"),
             "jockey": cur_jockey,
             "prevJockey": prev_jockey,
             "jockeyChanged": jockey_changed,
-            "trainer": str(r.get("trName") or ""),
+            "jockeyWinRate": jk_win,
+            "jockeyPlaceRate": jk_plc,
+            "jockeyUpgrade": jockey_upgrade,
+            "trainer": trainer_name,
+            "trainerPlaceRate": tr_plc,
+            "equip": extra.get("equip", ""),
+            "equipAdded": bool(extra.get("equipAdded")),
+            "trainCount": train_cnt,
+            "scratched": bool(extra.get("scratched")),
             "tasf": tasf,
+            "tasfSource": tasf_source,
+            "trialTime": trial.get("rcTime") if trial else None,
             "pai": 0.0,
             "fsi": fsi,
             "sos": sos,
             "gpb": gpb,
             "wbr": wbr,
+            "wgHr": wg_hr,
             "bfi": bfi,
             "bfiLevel": bfi_level,
+            "daysSince": days_since,
             "wis": wis,
             "s1f": avg_s1f,
             "g3f": avg_g3f,
@@ -430,8 +1101,14 @@ def build_race_payload(
         }
         scored.append(runner_obj)
 
-    front_count = sum(1 for x in scored if x["style"] == "선행")
+    # 전개 유불리(PAI) & 개별 6축 변수 판정
+    active_scored = [x for x in scored if not x.get("scratched")]
+    front_count = sum(1 for x in active_scored if x["style"] == "선행")
     for x in scored:
+        if x.get("scratched"):
+            x["pai"] = 0.0
+            x["risk"] = {"level": "none", "count": 0, "reasons": ["출전취소/제외"]}
+            continue
         if front_count >= 4:
             x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1) if x["style"] == "선행" else (5.5 if x["style"] == "추입" else 1.8)
         elif front_count == 3:
@@ -440,29 +1117,88 @@ def build_race_payload(
             x["pai"] = 5.0 if x["style"] == "선행" else (-2.5 if x["style"] == "추입" else 1.0)
         else:
             x["pai"] = 1.5 if x["style"] == "선행" else (0.5 if x["style"] == "선입" else -0.8)
-        x["risk"] = eval_horse_6axes(x)
+        # 건조 주로(<=5%)에서는 추입 +0.8 / 선행 -0.6 추가
+        if track_moisture <= 5:
+            x["pai"] = round(x["pai"] + (0.8 if x["style"] == "추입" else (-0.6 if x["style"] == "선행" else 0.0)), 1)
+        x["risk"] = eval_horse_6axes(x, dist)
 
+    # 공정 승률·배당 산출 (보정된 다변량 스코어 + 현실적 온도 T=6.2)
     raw_odds = [r.get("winOdds") for r in runners]
-    if any((safe_float(o, 0.0) or 0.0) > 1.0 for o in raw_odds):
-        probs = calc_fair_probs(raw_odds, power=1.15)
-        for x, p in zip(scored, probs):
-            x["fairWinPct"] = round(p * 100.0, 1)
-            x["fairOdds"] = round(100.0 / max(x["fairWinPct"], 0.5), 1)
+    has_live_odds = any((safe_float(o, 0.0) or 0.0) > 1.0 for o in raw_odds)
+
+    model_scores: List[float] = []
+    for x in scored:
+        if x.get("scratched"):
+            model_scores.append(-999.0)
+            continue
+        # 장거리 고부중(55kg↑) 페널티 / 경량 보너스
+        wt_term = 0.0
+        if dist >= 1700:
+            if x["weight"] >= 55.5:
+                wt_term = -3.2
+            elif x["weight"] >= 55.0:
+                wt_term = -1.8
+            elif x["weight"] <= 53.5:
+                wt_term = +1.4
+        else:
+            wt_term = (54.0 - x["weight"]) * 0.25
+
+        # 기수·조교사 실력 + 기수 업그레이드 + 신규 장구 + 컨디션
+        people_term = (
+            (x["jockeyPlaceRate"] - 19.0) * 0.14
+            + (x["trainerPlaceRate"] - 19.0) * 0.08
+            + max(-2.0, min(2.5, x["jockeyUpgrade"] * 0.18))
+        )
+        equip_term = 1.0 if x["equipAdded"] else 0.0
+        bfi_term = 1.2 if x["bfiLevel"] == "good" else (-1.8 if x["bfiLevel"] == "warn" else 0.0)
+        rating_term = ((x["rating"] - race_avg_rating) * 0.06) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
+
+        s = (
+            0.42 * x["tasf"]
+            + 0.70 * x["pai"]
+            + 0.30 * (x["fsi"] - 100.0)
+            + 0.55 * x["sos"]
+            + 0.55 * x["gpb"]
+            + 0.08 * x["wis"]
+            + wt_term
+            + people_term
+            + equip_term
+            + bfi_term
+            + rating_term
+        )
+        model_scores.append(s)
+
+    valid_scores = [s for s in model_scores if s > -900.0]
+    m_max = max(valid_scores) if valid_scores else 0.0
+    exps = [math.exp((s - m_max) / 6.2) if s > -900.0 else 0.0 for s in model_scores]
+    exp_sum = sum(exps) or 1.0
+    model_probs = [e / exp_sum for e in exps]
+
+    if has_live_odds:
+        # 빌 벤터 2단계 결합 (모델 55% + 시장 FLB 보정확률 45% 로그 선형 결합)
+        market_probs = calc_fair_probs(raw_odds, power=1.15)
+        blended_raw = []
+        for mp, kp, x in zip(model_probs, market_probs, scored):
+            if x.get("scratched") or mp <= 0:
+                blended_raw.append(0.0)
+            else:
+                blended_raw.append((max(mp, 1e-4) ** 0.55) * (max(kp, 1e-4) ** 0.45))
+        b_sum = sum(blended_raw) or 1.0
+        final_probs = [b / b_sum for b in blended_raw]
     else:
-        scores = [
-            0.45 * x["tasf"] + 0.8 * x["pai"] + 0.35 * (x["fsi"] - 100.0)
-            + 0.7 * x["sos"] + 0.6 * x["gpb"] + 0.05 * x["wis"]
-            for x in scored
-        ]
-        m = max(scores) if scores else 0.0
-        exps = [math.exp((s - m) / 3.8) for s in scores]
-        total = sum(exps) or 1.0
-        for x, e in zip(scored, exps):
-            pct = round((e / total) * 100.0, 1)
+        final_probs = model_probs
+
+    for x, p in zip(scored, final_probs):
+        if x.get("scratched"):
+            x["fairWinPct"] = 0.0
+            x["fairOdds"] = 0.0
+        else:
+            pct = round(p * 100.0, 1)
             x["fairWinPct"] = pct
             x["fairOdds"] = round(100.0 / max(pct, 0.5), 1)
 
     volatility = eval_race_6axes(scored, track_moisture)
+    strategy = assign_3tier_strategy(scored, dist, volatility)
 
     return {
         "race_id": race_id,
@@ -471,31 +1207,126 @@ def build_race_payload(
         "rc_no": rc_no,
         "dist": dist,
         "grade": grade,
-        "track_cond": f"함수율 {track_moisture}%",
+        "track_cond": cond_label,
         "status": "UPCOMING",
         "race_json": {
             "race_id": race_id,
             "meetName": MEET_NAMES.get(meet, str(meet)),
             "dist": dist,
             "grade": grade,
+            "trackInfo": {
+                "moisture": track_moisture,
+                "condLabel": cond_label,
+                "sandAvg": t_info.get("sandAvg"),
+                "sandDate": t_info.get("sandDate", ""),
+            },
             "volatility": volatility,
+            "strategy": strategy,
             "runners": scored,
         },
         "result_json": None,
     }
 
 
+def _compute_past_speeds(past: List[Dict[str, Any]], default_meet: int) -> List[float]:
+    speeds: List[float] = []
+    for x in past:
+        rc_t = safe_float(x.get("rc_time"))
+        d = safe_int(x.get("dist"), 0)
+        m = safe_int(x.get("meet"), default_meet) or default_meet
+        moist = parse_moisture_from_track(x.get("track_cond"))
+        wg = safe_float(x.get("wg_budam"))
+        sp = calc_speed_rating(rc_t, d, m, moisture=moist, wg_budam=wg)
+        if sp is not None:
+            speeds.append(sp)
+        elif safe_float(x.get("speed_rating")) is not None:
+            speeds.append(safe_float(x.get("speed_rating")))
+    return speeds
+
+
+def _recency_weighted_tasf(valid_speeds: List[float]) -> float:
+    top3 = valid_speeds[:3]
+    weights = [0.50, 0.32, 0.18][:len(top3)]
+    w_sum = sum(weights)
+    return round(sum(s * w for s, w in zip(top3, weights)) / w_sum, 1)
+
+
+def _calc_gpb(meet: int, dist: int, gate_num: int, style: str, track_moisture: int) -> float:
+    # 서울(1)은 급커브로 내선 유리 폭이 부경(3)보다 큼
+    seoul_boost = 1.15 if meet == 1 else (0.85 if meet == 3 else 1.0)
+    if dist <= 1200:
+        if gate_num <= 4:
+            gpb = (2.4 if style == "선행" else 1.2) * seoul_boost
+        elif gate_num >= 9:
+            gpb = (-3.2 if style == "선행" else -1.4) * seoul_boost
+        else:
+            gpb = 0.2
+    else:
+        if gate_num <= 4:
+            gpb = (1.8 if style in ("선행", "선입") else 0.8) * seoul_boost
+        elif gate_num >= 10:
+            gpb = (-2.8 if style == "선행" else -0.6) * seoul_boost
+        else:
+            gpb = 0.0
+
+    # 함수율 연동: 다습/포화(12%↑) 내선 선행 보너스, 건조(5%↓) 외곽 추입 소폭 완화
+    if track_moisture >= 12 and style == "선행" and gate_num <= 5:
+        gpb += 1.4
+    elif track_moisture >= 15 and gate_num >= 9 and style == "추입":
+        gpb -= 1.0
+    elif track_moisture <= 5 and style == "추입":
+        gpb += 0.6
+    return round(gpb, 1)
+
+
+def _calc_bfi(
+    rc_date: str, past: List[Dict[str, Any]], valid_speeds: List[float], ptin_cycl: int = 0
+) -> Tuple[str, str, Optional[int]]:
+    bfi = "보합세"
+    bfi_level = "mid"
+    days_since = None
+    if past and past[0].get("rc_date"):
+        try:
+            cur_d = dt.datetime.strptime(rc_date, "%Y%m%d").date()
+            prev_d = dt.datetime.strptime(str(past[0]["rc_date"]), "%Y%m%d").date()
+            days_since = (cur_d - prev_d).days
+        except ValueError:
+            days_since = None
+    if days_since is None and ptin_cycl > 0:
+        days_since = ptin_cycl * 7
+
+    if days_since is not None:
+        if days_since >= 65:
+            bfi, bfi_level = "휴양복귀", "warn"
+        elif len(valid_speeds) >= 2 and days_since <= 21 and valid_speeds[0] >= max(valid_speeds):
+            # 1전마 오탐 방지: 최소 2전 이상 기록이 있을 때만 피로반동 판정
+            bfi, bfi_level = "피로반동", "warn"
+        elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 2.5 and 24 <= days_since <= 56:
+            bfi, bfi_level = "상승피크", "good"
+        elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 1.0:
+            bfi, bfi_level = "상승세", "good"
+        elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) <= -3.0:
+            bfi, bfi_level = "피로누적", "warn"
+        elif days_since <= 18:
+            bfi, bfi_level = "과열주의", "warn"
+    return bfi, bfi_level, days_since
+
+
+# ============================================================================
+# 성적 + 확정배당 수집 (results / backfill)
+# ============================================================================
+
 def collect_results(
-    rc_date: str, meet: int, service_key: str, worker_url: str = "", admin_key: str = ""
+    rc_date: str,
+    meet: int,
+    service_key: str,
+    worker_url: str = "",
+    admin_key: str = "",
+    include_dividends: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """
-    경주별상세성적표(15089492)를 수집해:
-    1) weekly_races용 FINISHED + result_json 부분 업데이트 목록
-    2) horse_runs 누적 전적 목록
-    3) horses 마필 백과 업서트 목록
-    을 함께 생성합니다.
-    """
     rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
+    div_map = fetch_dividends(rc_date, meet, service_key, worker_url, admin_key) if (rows and include_dividends) else {}
+
     runs: List[Dict[str, Any]] = []
     horses_map: Dict[str, Dict[str, Any]] = {}
     race_groups: Dict[int, List[Dict[str, Any]]] = {}
@@ -508,7 +1339,11 @@ def collect_results(
         dist = safe_int(row.get("rcDist"), 0)
         rc_time = parse_race_time(row.get("rcTime"))
         ord_num = safe_int(row.get("ord"), 99)
-        speed_rating = round(100.0 - max(0.0, ((rc_time or 80.0) - (dist / 16.2)) * 2.5), 1) if rc_time and dist else None
+        wg_budam = safe_float(row.get("wgBudam"))
+        wg_hr, wg_diff = parse_horse_weight_with_diff(row.get("wgHr"))
+        track_str = str(row.get("track") or "")
+        moisture = parse_moisture_from_track(track_str)
+        speed_rating = calc_speed_rating(rc_time, dist, meet, moisture=moisture, wg_budam=wg_budam)
 
         run_item = {
             "run_id": f"{rc_date}_{meet}_{rc_no}_{hr_no}",
@@ -523,9 +1358,9 @@ def collect_results(
             "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
             "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
             "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
-            "wg_budam": safe_float(row.get("wgBudam")),
-            "wg_hr": parse_horse_weight(row.get("wgHr")),
-            "track_cond": str(row.get("track") or ""),
+            "wg_budam": wg_budam,
+            "wg_hr": wg_hr,
+            "track_cond": track_str,
             "jockey": str(row.get("jkName") or ""),
             "trainer": str(row.get("trName") or ""),
             "speed_rating": speed_rating,
@@ -541,9 +1376,11 @@ def collect_results(
             "rcTime": rc_time,
             "winOdds": safe_float(row.get("winOdds")),
             "plcOdds": safe_float(row.get("plcOdds")),
+            "wgHr": wg_hr,
+            "wgDiff": wg_diff,
             "dist": dist,
             "grade": str(row.get("rank") or ""),
-            "track": str(row.get("track") or ""),
+            "track": track_str,
         })
 
         origin_val = str(row.get("prdCty") or row.get("birthPlace") or "").strip()
@@ -561,7 +1398,6 @@ def collect_results(
             "profile_json": None,
         }
 
-    # 경주 종료(FINISHED) 상태 + 착순 요약 result_json 생성 (기존 race_json은 worker가 보존)
     race_updates: List[Dict[str, Any]] = []
     for rc_no, items in sorted(race_groups.items()):
         items_sorted = sorted(items, key=lambda x: (x["ord"] if x["ord"] > 0 else 99))
@@ -579,6 +1415,7 @@ def collect_results(
             "race_json": None,
             "result_json": {
                 "top3": [{"ord": x["ord"], "gate": x["gate"], "name": x["name"], "winOdds": x["winOdds"]} for x in top3],
+                "dividends": div_map.get(rc_no, {}),
                 "finish_order": [
                     {"ord": x["ord"], "gate": x["gate"], "hrNo": x["hrNo"], "name": x["name"], "rcTime": x["rcTime"]}
                     for x in items_sorted
@@ -589,22 +1426,19 @@ def collect_results(
     return race_updates, runs, list(horses_map.values())
 
 
-
 def get_backfill_dates(weeks: int = 8) -> List[str]:
-    """오늘 이전 최근 N주간의 금·토·일 경주일 목록(오래된 순)을 반환합니다."""
     now = dt.datetime.now(KST).date()
     start = now - dt.timedelta(days=max(1, weeks) * 7)
     dates: List[str] = []
     cur = start
     while cur < now:
-        if cur.weekday() in (4, 5, 6):  # 금(4), 토(5), 일(6)
+        if cur.weekday() in (4, 5, 6):
             dates.append(cur.strftime("%Y%m%d"))
         cur += dt.timedelta(days=1)
     return dates
 
 
 def run_backfill(weeks: int, service_key: str, worker_url: str, admin_key: str) -> None:
-    """최근 N주 과거 성적을 일자별로 horse_runs/horses에 적재합니다 (weekly_races는 건드리지 않음)."""
     dates = get_backfill_dates(weeks)
     total_runs = 0
     total_horses = 0
@@ -615,7 +1449,9 @@ def run_backfill(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         day_horses: Dict[str, Dict[str, Any]] = {}
         for meet in (1, 2, 3):
             try:
-                _, runs, horses = collect_results(rc_date, meet, service_key, worker_url, admin_key)
+                _, runs, horses = collect_results(
+                    rc_date, meet, service_key, worker_url, admin_key, include_dividends=False
+                )
                 day_runs.extend(runs)
                 for h in horses:
                     day_horses[h["hr_no"]] = h
@@ -635,8 +1471,12 @@ def run_backfill(weeks: int, service_key: str, worker_url: str, admin_key: str) 
     print(f"[BACKFILL DONE] 누적 저장 합계: runs={total_runs}, horses_updates={total_horses}")
 
 
+# ============================================================================
+# 메인 실행
+# ============================================================================
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="KRA 한국 경마 퀀트 수집·동기화 스크립트")
+    parser = argparse.ArgumentParser(description="KRA 한국 경마 퀀트 수집·동기화 스크립트 (v3.0)")
     parser.add_argument("--mode", choices=["full", "patch", "results", "backfill"], default="patch")
     parser.add_argument("--rc-date", dest="rc_date", default=None, help="YYYYMMDD 수동 지정")
     parser.add_argument("--weeks", type=int, default=8, help="backfill 시 과거 수집 주수 (기본 8주)")
@@ -658,10 +1498,16 @@ def main() -> int:
     all_horses: List[Dict[str, Any]] = []
     all_horse_runs: List[Dict[str, Any]] = []
 
+    # 기수·조교사 성적 및 주행심사는 경마장별 1회만 캐싱해 API 호출 최소화
+    people_cache: Dict[int, Tuple[Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]] = {}
+    trial_cache: Dict[Tuple[int, str], Dict[str, Dict[str, Any]]] = {}
+
     for rc_date in target_dates:
         for meet in (1, 2, 3):
             if args.mode == "results":
-                race_updates, runs, horses = collect_results(rc_date, meet, service_key, worker_url, admin_key)
+                race_updates, runs, horses = collect_results(
+                    rc_date, meet, service_key, worker_url, admin_key, include_dividends=True
+                )
                 all_races.extend(race_updates)
                 all_horse_runs.extend(runs)
                 all_horses.extend(horses)
@@ -670,6 +1516,19 @@ def main() -> int:
             entries = fetch_kra_api(KRA_ENTRY_SHEET_URL, rc_date, meet, service_key, worker_url, admin_key)
             if not entries:
                 continue
+
+            if meet not in people_cache:
+                people_cache[meet] = fetch_people_stats(meet, service_key, worker_url, admin_key)
+            jockey_stats, trainer_stats = people_cache[meet]
+
+            ym_key = (meet, rc_date[:6])
+            if ym_key not in trial_cache:
+                trial_cache[ym_key] = fetch_recent_trials(meet, rc_date, service_key, worker_url, admin_key)
+            trial_map = trial_cache[ym_key]
+
+            track_info = fetch_track_status(rc_date, meet, service_key, worker_url, admin_key)
+            chulma_map = fetch_chulma_enrichment(rc_date, meet, service_key, worker_url, admin_key)
+            jockey_chg_map = fetch_jockey_changes(rc_date, meet, service_key, worker_url, admin_key)
 
             grouped: Dict[int, List[Dict[str, Any]]] = {}
             hr_nos: List[str] = []
@@ -684,14 +1543,28 @@ def main() -> int:
 
             history_map = fetch_batch_history(worker_url, admin_key, hr_nos, limit_per_horse=6)
             for rc_no, runners in sorted(grouped.items()):
-                all_races.append(build_race_payload(rc_date, meet, rc_no, runners, history_map))
+                all_races.append(
+                    build_race_payload(
+                        rc_date=rc_date,
+                        meet=meet,
+                        rc_no=rc_no,
+                        runners=runners,
+                        history_map=history_map,
+                        track_info=track_info,
+                        chulma_map=chulma_map,
+                        jockey_chg_map=jockey_chg_map,
+                        jockey_stats=jockey_stats,
+                        trainer_stats=trainer_stats,
+                        trial_map=trial_map,
+                    )
+                )
 
     if not all_races and not all_horses and not all_horse_runs:
         print(f"[INFO] 동기화할 데이터가 없습니다. dates={target_dates}, mode={args.mode}")
         return 0
 
     result = push_sync_to_worker(worker_url, admin_key, all_races, all_horses, all_horse_runs)
-    print(f"[OK] Worker sync 완료: {result}")
+    print(f"[OK] Worker sync 완료 (v3.0): {result}")
     return 0
 
 
