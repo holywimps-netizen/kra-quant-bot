@@ -1628,7 +1628,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         day_eval_cnt = 0
         for meet in (1, 2, 3):
             try:
-                rows = fetch_kra_api(KRA_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
+                rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
             except Exception as exc:
                 print(f"[BT WARN] 성적 조회 실패 {rc_date} meet={meet}: {exc}")
                 continue
