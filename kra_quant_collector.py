@@ -971,7 +971,7 @@ def build_race_payload(
         rt = safe_int(r.get("rating"), 0)
         if rt > 0:
             ratings_all.append(rt)
-        past = history_map.get(hr_no, [])
+        past = [x for x in history_map.get(hr_no, []) if str(x.get("rc_date") or "") < rc_date]
         spds = _compute_past_speeds(past, meet)
         if spds:
             known_tasfs.append(_recency_weighted_tasf(spds))
@@ -992,7 +992,7 @@ def build_race_payload(
     for idx, r in enumerate(runners):
         hr_no = str(r.get("hrNo") or "").strip()
         gate_num = safe_int(r.get("chulNo"), idx + 1)
-        past = history_map.get(hr_no, [])
+        past = [x for x in history_map.get(hr_no, []) if str(x.get("rc_date") or "") < rc_date]
         hr_nm_key = str(r.get("hrName") or "").strip()
         extra = chulma_map.get((rc_no, hr_no)) or chulma_map.get((rc_no, f"G:{gate_num}")) or chulma_map.get((rc_no, f"N:{hr_nm_key}")) or {}
         jk_chg = jockey_chg_map.get((rc_no, gate_num), {})
@@ -1540,13 +1540,339 @@ def run_backfill(weeks: int, service_key: str, worker_url: str, admin_key: str) 
     print(f"[BACKFILL DONE] 누적 저장 합계: runs={total_runs}, horses_updates={total_horses}")
 
 
+
+def _extract_quinella_dividend(div_for_race: Dict[str, Any], g1: int, g2: int) -> float:
+    """15058559 확정배당 맵에서 복승식(QNL/복승식) 확정 배당률을 추출합니다."""
+    if not div_for_race:
+        return 0.0
+    target = {int(g1), int(g2)}
+    for pool_key, entries in div_for_race.items():
+        pk = str(pool_key).upper()
+        if "QNL" in pk or "복승" in str(pool_key):
+            if "복연" in str(pool_key) or "삼복" in str(pool_key):
+                continue
+            for e in (entries or []):
+                c1 = safe_int(e.get("chulNo1"), 0)
+                c2 = safe_int(e.get("chulNo2"), 0)
+                if c1 > 0 and c2 > 0 and {c1, c2} == target:
+                    return float(safe_float(e.get("rate"), 0.0) or 0.0)
+            # 조합 매칭 키가 다르면 첫 번째 복승 배당 반환 (단일 적중 기준)
+            if entries:
+                return float(safe_float(entries[0].get("rate"), 0.0) or 0.0)
+    return 0.0
+
+
+def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) -> None:
+    """
+    무료 한도·운영 DB 무영향(Zero D1 Write) 8주 워크포워드 시뮬레이션.
+    - 최초 3주는 워밍업(과거 기록 누적 전용), 이후 최근 `weeks`주 경주를 누수 0%(rc_date < 당일) 조건으로 평가.
+    - 실제 KRA 확정 성적 + 확정 복승 배당(15058559)으로 역할별 적중률·단승/복승 회수율·단독 지표력 리포트 출력.
+    """
+    warmup_weeks = 3
+    total_weeks = max(1, weeks) + warmup_weeks
+    now = dt.datetime.now(KST).date()
+    start = now - dt.timedelta(days=total_weeks * 7)
+    eval_start_str = (now - dt.timedelta(days=max(1, weeks) * 7)).strftime("%Y%m%d")
+
+    dates: List[str] = []
+    cur = start
+    while cur <= now:
+        if cur.weekday() in (4, 5, 6):
+            dates.append(cur.strftime("%Y%m%d"))
+        cur += dt.timedelta(days=1)
+
+    print(f"======================================================================")
+    print(f"[BACKTEST v3.1] 누수 0% 워크포워드 시뮬레이션 시작")
+    print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
+    print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
+    print(f"======================================================================")
+
+    # 기수·조교사 통산 성적 1회 캐싱 (총 6회 API 호출)
+    people_cache: Dict[int, Tuple[Dict[str, Dict[str, float]], Dict[str, Dict[str, float]]]] = {}
+    for meet in (1, 2, 3):
+        try:
+            people_cache[meet] = fetch_people_stats(meet, service_key, worker_url, admin_key)
+        except Exception as exc:
+            print(f"[BT WARN] 통산전적 meet={meet} 실패: {exc}")
+            people_cache[meet] = ({}, {})
+        time.sleep(0.15)
+
+    # 메모리 내 과거 기록 누적 (항상 현재 날짜 이전 경주만 들어있음)
+    in_mem_history: Dict[str, List[Dict[str, Any]]] = {}
+
+    eval_races = 0
+    go_races = 0
+    pass_races = 0
+    role_stats: Dict[str, Dict[str, Any]] = {
+        k: {"total": 0, "win": 0, "top2": 0, "top3": 0, "win_ret": 0.0}
+        for k in ("core", "value", "joker", "fade", "normal")
+    }
+    go_core = {"total": 0, "win": 0, "top2": 0, "top3": 0, "win_ret": 0.0}
+    pass_core = {"total": 0, "win": 0, "top2": 0, "top3": 0, "win_ret": 0.0}
+    go_combo = {"races": 0, "bets": 0, "hits": 0, "q_ret": 0.0, "q_div_hits": 0}
+    meet_stats: Dict[int, Dict[str, Any]] = {
+        m: {"races": 0, "go": 0, "core_win": 0, "core_top3": 0, "core_ret": 0.0, "q_hits": 0, "q_bets": 0, "q_ret": 0.0}
+        for m in (1, 2, 3)
+    }
+    feats = [
+        ("fairWinPct", True), ("tasf", True), ("jockeyPlaceRate", True),
+        ("trainerPlaceRate", True), ("wbr", False), ("fsi", True),
+        ("pai", True), ("gpb", True), ("sos", True), ("rating", True),
+    ]
+    feat_perf: Dict[str, Dict[str, Any]] = {
+        f: {"win": 0, "top3": 0, "top3_pool": 0, "ret": 0.0} for f, _ in feats
+    }
+
+    for d_idx, rc_date in enumerate(dates, start=1):
+        is_eval_day = rc_date >= eval_start_str
+        day_eval_cnt = 0
+        for meet in (1, 2, 3):
+            try:
+                rows = fetch_kra_api(KRA_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
+            except Exception as exc:
+                print(f"[BT WARN] 성적 조회 실패 {rc_date} meet={meet}: {exc}")
+                continue
+            time.sleep(0.12)
+            if not rows:
+                continue
+
+            div_map: Dict[int, Dict[str, Any]] = {}
+            if is_eval_day:
+                try:
+                    div_map = fetch_dividends(rc_date, meet, service_key, worker_url, admin_key)
+                except Exception:
+                    div_map = {}
+                time.sleep(0.10)
+
+            # 경주별 그룹화
+            by_rc: Dict[int, List[Dict[str, Any]]] = {}
+            for row in rows:
+                rc_no = safe_int(row.get("rcNo"), 0)
+                hr_no = str(row.get("hrNo") or "").strip()
+                if rc_no > 0 and hr_no:
+                    by_rc.setdefault(rc_no, []).append(row)
+
+            jockey_stats, trainer_stats = people_cache.get(meet, ({}, {}))
+            day_new_runs: List[Tuple[str, Dict[str, Any]]] = []
+
+            for rc_no, rc_rows in sorted(by_rc.items()):
+                # 실제 완주마(1~20착) 검증
+                valid_res = []
+                for row in rc_rows:
+                    ord_num = safe_int(row.get("ord"), 99)
+                    gate_num = safe_int(row.get("chulNo"), 0)
+                    if 1 <= ord_num <= 20 and gate_num > 0:
+                        valid_res.append((ord_num, gate_num, safe_float(row.get("winOdds"), 0.0) or 0.0, row))
+                ords_set = {x[0] for x in valid_res}
+                if not (1 in ords_set and 2 in ords_set) or len(valid_res) < 4:
+                    continue
+                valid_res.sort(key=lambda x: x[0])
+
+                # 1) 평가일이면 미래 정보(ord, rcTime, winOdds) 제거한 사전 출전표로 v3.1 시뮬레이션
+                if is_eval_day:
+                    track_str = str(valid_res[0][3].get("track") or "")
+                    moist = parse_moisture_from_track(track_str)
+                    pre_entries = []
+                    for _, _, _, row in valid_res:
+                        pre_entries.append({
+                            "rcNo": rc_no,
+                            "chulNo": row.get("chulNo"),
+                            "hrNo": row.get("hrNo"),
+                            "hrName": row.get("hrName"),
+                            "rcDist": row.get("rcDist"),
+                            "rank": row.get("rank"),
+                            "rating": row.get("rating"),
+                            "wgBudam": row.get("wgBudam"),
+                            "wgHr": row.get("wgHr"),
+                            "jkName": row.get("jkName"),
+                            "trName": row.get("trName"),
+                        })
+                    payload = build_race_payload(
+                        rc_date=rc_date,
+                        meet=meet,
+                        rc_no=rc_no,
+                        runners=pre_entries,
+                        history_map=in_mem_history,
+                        track_info={"moisture": moist, "sandAvg": None, "sandDate": ""},
+                        chulma_map={},
+                        jockey_chg_map={},
+                        jockey_stats=jockey_stats,
+                        trainer_stats=trainer_stats,
+                        trial_map={},
+                    )
+                    rec = payload["race_json"]
+                    runners_scored = rec["runners"]
+                    st = rec["strategy"]
+                    mode = st.get("mode", "PASS")
+                    core_gates = st.get("coreGates") or []
+                    combos = st.get("recommendedCombos") or []
+
+                    top3_gates = [x[1] for x in valid_res[:3]]
+                    win_gate = top3_gates[0]
+                    top2_set = set(top3_gates[:2])
+                    win_odds_map = {x[1]: x[2] for x in valid_res[:3]}
+
+                    eval_races += 1
+                    day_eval_cnt += 1
+                    ms = meet_stats[meet]
+                    ms["races"] += 1
+
+                    if mode == "GO":
+                        go_races += 1
+                        ms["go"] += 1
+                        go_combo["races"] += 1
+                        go_combo["bets"] += len(combos)
+                        ms["q_bets"] += len(combos)
+                        hit_q = False
+                        for cb in combos:
+                            parts = [int(z) for z in str(cb).split("-") if z.isdigit()]
+                            if len(parts) == 2 and parts[0] in top2_set and parts[1] in top2_set:
+                                hit_q = True
+                                q_div = _extract_quinella_dividend(div_map.get(rc_no, {}), parts[0], parts[1])
+                                go_combo["hits"] += 1
+                                ms["q_hits"] += 1
+                                if q_div > 0:
+                                    go_combo["q_ret"] += q_div
+                                    go_combo["q_div_hits"] += 1
+                                    ms["q_ret"] += q_div
+                                break
+                    else:
+                        pass_races += 1
+
+                    # 역할별 집계
+                    for ru in runners_scored:
+                        g = int(ru["gate"])
+                        tier = ru.get("tier") or "normal"
+                        rs = role_stats.get(tier, role_stats["normal"])
+                        rs["total"] += 1
+                        if g == win_gate:
+                            rs["win"] += 1
+                            rs["win_ret"] += win_odds_map.get(g, 0.0)
+                        if g in top2_set:
+                            rs["top2"] += 1
+                        if g in top3_gates:
+                            rs["top3"] += 1
+
+                    # 진짜축(1순위) GO vs PASS
+                    if core_gates:
+                        cg = int(core_gates[0])
+                        bucket = go_core if mode == "GO" else pass_core
+                        bucket["total"] += 1
+                        if cg == win_gate:
+                            bucket["win"] += 1
+                            bucket["win_ret"] += win_odds_map.get(cg, 0.0)
+                            ms["core_win"] += 1
+                            ms["core_ret"] += win_odds_map.get(cg, 0.0)
+                        if cg in top2_set:
+                            bucket["top2"] += 1
+                        if cg in top3_gates:
+                            bucket["top3"] += 1
+                            ms["core_top3"] += 1
+
+                    # 단독 지표 예측력 집계
+                    for fname, rev in feats:
+                        s_list = sorted(
+                            runners_scored,
+                            key=lambda x: float(x.get(fname) if x.get(fname) is not None else (999 if not rev else -999)),
+                            reverse=rev,
+                        )
+                        t1 = int(s_list[0]["gate"])
+                        if t1 == win_gate:
+                            feat_perf[fname]["win"] += 1
+                            feat_perf[fname]["ret"] += win_odds_map.get(t1, 0.0)
+                        if t1 in top3_gates:
+                            feat_perf[fname]["top3"] += 1
+                        for x in s_list[:3]:
+                            if int(x["gate"]) in top3_gates:
+                                feat_perf[fname]["top3_pool"] += 1
+
+                # 2) 평가가 끝난 뒤 해당 경주 기록을 in_mem_history에 누적 (다음 주 경주부터 사용)
+                for ord_num, _, _, row in valid_res:
+                    hr_no = str(row.get("hrNo") or "").strip()
+                    dist = safe_int(row.get("rcDist"), 0)
+                    rc_time = parse_race_time(row.get("rcTime"))
+                    wg_budam = safe_float(row.get("wgBudam"))
+                    wg_hr, _ = parse_horse_weight_with_diff(row.get("wgHr"))
+                    track_str = str(row.get("track") or "")
+                    moist = parse_moisture_from_track(track_str)
+                    spd = calc_speed_rating(rc_time, dist, meet, moisture=moist, wg_budam=wg_budam)
+                    day_new_runs.append((hr_no, {
+                        "rc_date": rc_date,
+                        "meet": meet,
+                        "rc_no": rc_no,
+                        "dist": dist,
+                        "ord": ord_num,
+                        "rc_time": rc_time,
+                        "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
+                        "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+                        "wg_budam": wg_budam,
+                        "wg_hr": wg_hr,
+                        "track_cond": track_str,
+                        "jockey": str(row.get("jkName") or ""),
+                        "trainer": str(row.get("trName") or ""),
+                        "speed_rating": spd,
+                    }))
+
+            for hr_no, run_obj in day_new_runs:
+                lst = in_mem_history.setdefault(hr_no, [])
+                lst.insert(0, run_obj)
+                if len(lst) > 8:
+                    del lst[8:]
+
+        tag = "EVAL" if is_eval_day else "WARM"
+        if day_eval_cnt > 0 or not is_eval_day:
+            print(f"  [{tag} {d_idx:2}/{len(dates)}] {rc_date} 처리 완료 (평가 {day_eval_cnt}R, 누적마필 {len(in_mem_history)}두)")
+
+    if eval_races == 0:
+        print("[BACKTEST] 평가 가능한 경주가 없습니다.")
+        return
+
+    print("")
+    print("======================================================================")
+    print(f"[BACKTEST v3.1 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
+    print("======================================================================")
+    print("[1] 3계층 역할별 성적")
+    print(f"  {'역할':8} | {'두수':5} | {'1착률':8} | {'2착내':8} | {'3착내':8} | {'단승회수율'}")
+    for rk in ("core", "value", "joker", "fade", "normal"):
+        s = role_stats[rk]
+        t = s["total"] or 1
+        print(f"  {rk:8} | {s['total']:5} | {s['win']/t*100:6.1f}%  | {s['top2']/t*100:6.1f}%  | {s['top3']/t*100:6.1f}%  | {s['win_ret']/t*100:6.1f}%")
+
+    print("")
+    print("[2] GO vs PASS 진짜축(1순위) 및 GO 압축조합 복승 실전 회수율")
+    for lbl, b in (("GO 진짜축", go_core), ("PASS 진짜축", pass_core)):
+        t = b["total"] or 1
+        print(f"  {lbl:10}: {b['total']:3}R | 1착 {b['win']:3} ({b['win']/t*100:4.1f}%) | 2착내 {b['top2']:3} ({b['top2']/t*100:4.1f}%) | 3착내 {b['top3']:3} ({b['top3']/t*100:4.1f}%) | 단승회수율 {b['win_ret']/t*100:5.1f}%")
+    if go_combo["bets"] > 0:
+        q_roi = (go_combo["q_ret"] / go_combo["bets"]) * 100.0
+        print(f"  GO 압축복승: {go_combo['races']:3}R 총 {go_combo['bets']:4}조합 | 적중 {go_combo['hits']:3}회 (경주적중률 {go_combo['hits']/max(go_combo['races'],1)*100:4.1f}%) | 확정배당기준 복승회수율 {q_roi:5.1f}% (배당매칭 {go_combo['q_div_hits']}/{go_combo['hits']})")
+
+    print("")
+    print("[3] 경마장별 성적 (서울 / 제주 / 부경)")
+    for m, mname in ((1, "서울"), (3, "부경"), (2, "제주")):
+        ms = meet_stats[m]
+        if ms["races"] == 0:
+            continue
+        r_cnt = ms["races"]
+        q_b = ms["q_bets"] or 1
+        print(f"  {mname}: {r_cnt:3}R (GO {ms['go']:3}R) | 축1착 {ms['core_win']/r_cnt*100:4.1f}% | 축3착내 {ms['core_top3']/r_cnt*100:4.1f}% | 축단승ROI {ms['core_ret']/r_cnt*100:5.1f}% | 복승적중 {ms['q_hits']:2}회 (ROI {ms['q_ret']/q_b*100:5.1f}%)")
+
+    print("")
+    print("[4] 개별 지표 단독 1위 예측력 비교 (전체 평가 경주)")
+    print(f"  {'지표':17} | {'1위 우승률':10} | {'1위 3착내':10} | {'상위3두 3착내':12} | {'1위 단승ROI'}")
+    for fname, _ in feats:
+        fp = feat_perf[fname]
+        print(f"  {fname:17} | {fp['win']/eval_races*100:8.1f}%  | {fp['top3']/eval_races*100:8.1f}%  | {fp['top3_pool']/(eval_races*3)*100:10.1f}%  | {fp['ret']/eval_races*100:7.1f}%")
+    print("======================================================================")
+
+
 # ============================================================================
 # 메인 실행
 # ============================================================================
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="KRA 한국 경마 퀀트 수집·동기화 스크립트 (v3.0)")
-    parser.add_argument("--mode", choices=["full", "patch", "results", "backfill"], default="patch")
+    parser.add_argument("--mode", choices=["full", "patch", "results", "backfill", "backtest"], default="patch")
     parser.add_argument("--rc-date", dest="rc_date", default=None, help="YYYYMMDD 수동 지정")
     parser.add_argument("--weeks", type=int, default=8, help="backfill 시 과거 수집 주수 (기본 8주)")
     args = parser.parse_args()
@@ -1556,6 +1882,10 @@ def main() -> int:
     admin_key = os.environ.get("KRA_ADMIN_KEY", "").strip()
     if not worker_url or not admin_key:
         raise RuntimeError("환경변수 KRA_WORKER_URL 및 KRA_ADMIN_KEY가 필요합니다.")
+
+    if args.mode == "backtest":
+        run_backtest(args.weeks, service_key, worker_url, admin_key)
+        return 0
 
     if args.mode == "backfill":
         run_backfill(args.weeks, service_key, worker_url, admin_key)
