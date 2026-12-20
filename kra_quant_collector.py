@@ -565,16 +565,28 @@ def fetch_recent_trials(
 
 
 def fetch_dividends(
-    rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str
+    rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str,
+    pool_filter: Optional[str] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """15058559 확정배당율 통합 정보에서 경주별 승식 확정배당을 수집합니다."""
+    q_params: Dict[str, Any] = {"meet": str(meet), "rc_date": rc_date}
+    if pool_filter:
+        q_params["pool"] = pool_filter
     rows = fetch_kra_api_safe(
         f"확정배당_{rc_date}_{meet}",
         KRA_DIVIDEND_URL,
-        {"meet": str(meet), "rc_date": rc_date},
+        q_params,
         service_key, worker_url, admin_key,
-        num_of_rows=300, max_pages=2,
+        num_of_rows=1000, max_pages=3,
     )
+    if not rows and pool_filter:
+        rows = fetch_kra_api_safe(
+            f"확정배당전체_{rc_date}_{meet}",
+            KRA_DIVIDEND_URL,
+            {"meet": str(meet), "rc_date": rc_date},
+            service_key, worker_url, admin_key,
+            num_of_rows=1000, max_pages=3,
+        )
     div_map: Dict[int, Dict[str, Any]] = {}
     for row in rows:
         rc_no = safe_int(row.get("rcNo"), 0)
@@ -771,7 +783,7 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
             bad_flags.append("외곽 선행 경합")
         if r["bfi"] in ("피로반동", "피로누적", "과열주의"):
             bad_flags.append(r["bfi"])
-        if len(bad_flags) >= 2 or (r["risk"]["level"] == "warning" and r["fairWinPct"] < prob_sorted[0]["fairWinPct"] * 0.72):
+        if (len(bad_flags) >= 2 and r["fairWinPct"] < prob_sorted[0]["fairWinPct"] * 0.80) or (r["risk"]["level"] == "warning" and r["fairWinPct"] < prob_sorted[0]["fairWinPct"] * 0.68):
             r["tier"] = "fade"
             r["tierLabel"] = "위험인기"
             r["tierReason"] = " · ".join(bad_flags[:2])
@@ -899,23 +911,28 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
     elif len(value_gates) == 2 and fade_gate_list and len(combos) < 4:
         combos.append(f"{value_gates[0]}-{value_gates[1]}")
 
-    # Go / Pass 판정 (v3.1: 혼전·기록부족 경주 관망 강화)
+    # Go / Pass 판정 (v3.2: TASF 상위 일치 + 고확신 경주 정예 압축)
     top_prob = prob_sorted[0]["fairWinPct"]
     core_top_prob = core_list[0]["fairWinPct"] if core_list else 0.0
     core_is_prior = bool(core_list and core_list[0].get("tasfSource") == "prior")
+    tasf_top3_gates = {r["gate"] for r in sorted(active, key=lambda x: x["tasf"], reverse=True)[:3]}
+    core_in_tasf_top3 = bool(core_list and core_list[0]["gate"] in tasf_top3_gates)
     has_debut_heavy = sum(1 for r in active if not r["recent5"]) >= len(active) * 0.55
+
     if has_debut_heavy or core_is_prior:
         mode, reason = "PASS", "실전 기록 부족(신마·추정마 비중 과다)"
-    elif top_prob >= 42.0 and not fade_gate_list:
+    elif top_prob >= 44.0 and not fade_gate_list:
         mode, reason = "PASS", "초저배당 압도적 1강(기대가치 부족)"
-    elif volatility["level"] == "warning" and core_top_prob < 18.0 and not fade_gate_list:
+    elif volatility["level"] == "warning" and core_top_prob < 20.0 and not fade_gate_list:
         mode, reason = "PASS", "초혼전 변수 경고(확실한 축 부재)"
-    elif core_top_prob < 13.5 and not fade_gate_list:
-        mode, reason = "PASS", "상위권 혼전(압축 우위 부족)"
+    elif not core_in_tasf_top3 and not fade_gate_list:
+        mode, reason = "PASS", "스피드(TASF) 상위 불일치 — 혼전 관망"
+    elif core_top_prob < (14.5 if fade_gate_list else 16.5):
+        mode, reason = "PASS", "상위권 접전(압축 우위 부족)"
     elif fade_gate_list:
         mode, reason = "GO", f"위험 인기마({','.join(map(str, fade_gate_list))}번) 포착 — 중·고배당 승부"
     else:
-        mode, reason = "GO", f"{main_core}번 진짜축 중심 {len(combos)}조합 압축 승부"
+        mode, reason = "GO", f"{main_core}번 진짜축(스피드 검증) 중심 {len(combos)}조합 압축 승부"
 
     return {
         "mode": mode,
@@ -1195,25 +1212,31 @@ def build_race_payload(
         else:
             wt_term = (54.0 - x["weight"]) * 0.25
 
-        # v3.1 기수·조교사 실력(비중 상향) + 기수 업그레이드 + 신규 장구 + 컨디션 + prior 신뢰도 보정
+        # v3.2 382경주 실증 최적화: TASF(109.7%)·WBR(106.7%)·조교사(92.6%) 강화, 기수 인기쏠림(65.7%) 적정화
         people_term = (
-            (x["jockeyPlaceRate"] - 19.0) * 0.28
-            + (x["trainerPlaceRate"] - 19.0) * 0.14
-            + max(-2.0, min(2.8, x["jockeyUpgrade"] * 0.20))
+            (x["jockeyPlaceRate"] - 19.0) * 0.12
+            + (x["trainerPlaceRate"] - 19.0) * 0.16
+            + max(-1.8, min(2.4, x["jockeyUpgrade"] * 0.16))
         )
+        wbr_term = max(-2.2, min(2.4, (11.2 - float(x.get("wbr") or 11.2)) * 1.4))
         equip_term = 1.0 if x["equipAdded"] else 0.0
         bfi_term = 1.2 if x["bfiLevel"] == "good" else (-1.8 if x["bfiLevel"] == "warn" else 0.0)
-        rating_term = ((x["rating"] - race_avg_rating) * 0.07) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
-        prior_penalty = -1.8 if x.get("tasfSource") == "prior" else 0.0
+        rating_term = ((x["rating"] - race_avg_rating) * 0.06) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
+        prior_penalty = -2.2 if x.get("tasfSource") == "prior" else 0.0
+
+        # 부경(meet=3)은 직선주로가 500m로 길어 막판버팀(FSI) 비중 상향·선행편향(PAI) 완화
+        pai_w = 0.40 if meet == 3 else 0.50
+        fsi_w = 0.22 if meet == 3 else 0.14
 
         s = (
-            0.42 * x["tasf"]
-            + 0.55 * x["pai"]
-            + 0.14 * (x["fsi"] - 100.0)
-            + 0.20 * x["sos"]
-            + 0.50 * x["gpb"]
-            + 0.09 * x["wis"]
+            0.62 * x["tasf"]
+            + pai_w * x["pai"]
+            + fsi_w * (x["fsi"] - 100.0)
+            + 0.18 * x["sos"]
+            + 0.45 * x["gpb"]
+            + 0.08 * x["wis"]
             + wt_term
+            + wbr_term
             + people_term
             + equip_term
             + bfi_term
@@ -1224,7 +1247,7 @@ def build_race_payload(
 
     valid_scores = [s for s in model_scores if s > -900.0]
     m_max = max(valid_scores) if valid_scores else 0.0
-    exps = [math.exp((s - m_max) / 6.2) if s > -900.0 else 0.0 for s in model_scores]
+    exps = [math.exp((s - m_max) / 5.8) if s > -900.0 else 0.0 for s in model_scores]
     exp_sum = sum(exps) or 1.0
     model_probs = [e / exp_sum for e in exps]
 
@@ -1379,7 +1402,7 @@ def collect_results(
     include_dividends: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
     rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
-    div_map = fetch_dividends(rc_date, meet, service_key, worker_url, admin_key) if (rows and include_dividends) else {}
+    div_map = fetch_dividends(rc_date, meet, service_key, worker_url, admin_key, pool_filter="QNL") if (rows and include_dividends) else {}
 
     runs_by_rc: Dict[int, List[Dict[str, Any]]] = {}
     horses_by_rc: Dict[int, Dict[str, Dict[str, Any]]] = {}
@@ -1582,7 +1605,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v3.1] 누수 0% 워크포워드 시뮬레이션 시작")
+    print(f"[BACKTEST v3.2] 누수 0% 워크포워드 시뮬레이션 시작")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
@@ -1672,8 +1695,9 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                 if is_eval_day:
                     track_str = str(valid_res[0][3].get("track") or "")
                     moist = parse_moisture_from_track(track_str)
+                    # 동점 정렬 착시 방지: 반드시 착순순이 아닌 게이트 번호(chulNo)순으로 중립 정렬 후 투입
                     pre_entries = []
-                    for _, _, _, row in valid_res:
+                    for _, _, _, row in sorted(valid_res, key=lambda x: x[1]):
                         pre_entries.append({
                             "rcNo": rc_no,
                             "chulNo": row.get("chulNo"),
@@ -1829,7 +1853,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
 
     print("")
     print("======================================================================")
-    print(f"[BACKTEST v3.1 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
+    print(f"[BACKTEST v3.2 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
     print("======================================================================")
     print("[1] 3계층 역할별 성적")
     print(f"  {'역할':8} | {'두수':5} | {'1착률':8} | {'2착내':8} | {'3착내':8} | {'단승회수율'}")
