@@ -1179,9 +1179,19 @@ def build_race_payload(
             x["risk"] = {"level": "none", "count": 0, "reasons": ["출전취소/제외"]}
             continue
         if front_count >= 4:
-            x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1) if x["style"] == "선행" else (5.5 if x["style"] == "추입" else 1.8)
+            if x["style"] == "선행":
+                x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1)
+            elif x["style"] == "추입":
+                x["pai"] = 4.5
+            else:  # 선입: 황금 2선 포켓(1~6번) 가산, 외곽(8번↑) 감점
+                x["pai"] = 3.4 if x["gate"] <= 6 else (2.2 if x["gate"] == 7 else 1.0)
         elif front_count == 3:
-            x["pai"] = -4.2 if x["style"] == "선행" else (3.5 if x["style"] == "추입" else 1.0)
+            if x["style"] == "선행":
+                x["pai"] = round(-4.2 - (0.4 if x["gate"] >= 8 else 0.0), 1)
+            elif x["style"] == "추입":
+                x["pai"] = 3.2
+            else:  # 선입: 3선행 경합 시 안쪽·중간(1~6번) 가산, 외곽(8번↑) 감점
+                x["pai"] = 2.6 if x["gate"] <= 6 else (1.6 if x["gate"] == 7 else 0.6)
         elif front_count <= 1:
             x["pai"] = 5.0 if x["style"] == "선행" else (-2.5 if x["style"] == "추입" else 1.0)
         else:
@@ -1605,7 +1615,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v3.2] 누수 0% 워크포워드 시뮬레이션 시작")
+    print(f"[BACKTEST v3.3] 누수 0% 워크포워드 시뮬레이션 시작")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
