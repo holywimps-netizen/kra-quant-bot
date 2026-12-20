@@ -1035,6 +1035,30 @@
       .quiz-grid { grid-template-columns: 1fr; }
       .preview-toggle { display: none; }
     }
+  
+    /* v3.0 3계층 역할 배지 & 전략 배너 */
+    .tier-pill { display:inline-flex; align-items:center; font-size:11px; font-weight:800; padding:2px 7px; border-radius:999px; margin-left:4px; vertical-align:middle; line-height:1.25; }
+    .tier-core { background:#ecfdf5; color:#047857; border:1px solid #a7f3d0; }
+    .tier-value { background:#eff6ff; color:#1d4ed8; border:1px solid #bfdbfe; }
+    .tier-joker { background:#f5f3ff; color:#6d28d9; border:1px solid #ddd6fe; }
+    .tier-fade { background:#fff1f2; color:#be123c; border:1px solid #fecdd3; }
+    .equip-tag { display:inline-block; font-size:10.5px; font-weight:700; color:#7c3aed; background:#f5f3ff; padding:1px 5px; border-radius:5px; margin-left:4px; }
+    .strategy-strip { margin-top:10px; padding:12px 14px; border-radius:12px; border:1px solid var(--border); background:#f8fafc; display:flex; flex-direction:column; gap:8px; }
+    .strategy-strip.go { background:linear-gradient(135deg,#f0fdf4 0%,#f8fafc 100%); border-color:#bbf7d0; }
+    .strategy-strip.pass { background:linear-gradient(135deg,#fffbeb 0%,#f8fafc 100%); border-color:#fde68a; }
+    .strategy-top { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+    .strategy-mode { font-size:12px; font-weight:900; padding:3px 9px; border-radius:999px; letter-spacing:0.03em; }
+    .strategy-mode.go { background:#059669; color:#fff; }
+    .strategy-mode.pass { background:#d97706; color:#fff; }
+    .strategy-reason { font-size:13px; font-weight:700; color:#0f172a; }
+    .strategy-combos { font-size:12.5px; font-weight:800; color:#047857; background:#fff; border:1px solid #a7f3d0; padding:4px 10px; border-radius:8px; }
+    .strategy-roles { display:flex; flex-wrap:wrap; gap:6px; font-size:12px; }
+    .role-chip { background:#fff; border:1px solid var(--border); border-radius:8px; padding:4px 9px; font-weight:700; color:#334155; }
+    .role-chip.core { border-color:#a7f3d0; color:#047857; }
+    .role-chip.value { border-color:#bfdbfe; color:#1d4ed8; }
+    .role-chip.joker { border-color:#ddd6fe; color:#6d28d9; }
+    .role-chip.fade { border-color:#fecdd3; color:#be123c; }
+
   </style>
 </head>
 <body>
@@ -1248,6 +1272,19 @@
       return "num-dark";
     }
 
+    
+    function renderTierBadge(r) {
+      if (!r || !r.tierLabel) return "";
+      const cls = r.tier === "core" ? "tier-core" : r.tier === "value" ? "tier-value" : r.tier === "joker" ? "tier-joker" : r.tier === "fade" ? "tier-fade" : "";
+      return cls ? `<span class="tier-pill ${cls}" title="${esc(r.tierReason || "")}">${esc(r.tierLabel)}</span>` : "";
+    }
+
+    function tasfSourceLabel(src) {
+      if (src === "trial") return "주행심사";
+      if (src === "prior") return "신마보정";
+      return "실전기록";
+    }
+
     function condCls(level, label) {
       if (level === "good" || /상승/.test(label || "")) return "cond-good";
       if (level === "bad" || level === "warn" || /피로|과열|휴양/.test(label || "")) return "cond-bad";
@@ -1365,7 +1402,7 @@
             <div class="race-banner-sub">
               <span>${esc(fmtDateDot(race.rc_date))} (${esc(getDayKorean(race.rc_date))})</span>
               <span>· ${runners.length}두 출전</span>
-              <span>· 주로 <strong>${esc(race.track_cond || "미정")}</strong></span>
+              <span>· 주로 <strong>${esc(race.track_cond || "미정")}${data.trackInfo?.sandAvg ? ` · 모래 ${esc(data.trackInfo.sandAvg)}cm` : ""}</strong></span>
               <span>· ${race.status === "FINISHED" ? "확정" : "출전예정"}</span>
             </div>
           </div>
@@ -1374,6 +1411,32 @@
             <a class="link-down" href="#diagPanelArea">하단 리포트 ↓</a>
           </div>
         </div>
+        ${(() => {
+          const st = data.strategy;
+          if (!st) return "";
+          const isGo = String(st.mode || "").toUpperCase() === "GO";
+          const fmtGates = (arr) => (Array.isArray(arr) && arr.length ? arr.map((g) => g + "번").join(", ") : "없음");
+          const combosHtml = Array.isArray(st.recommendedCombos) && st.recommendedCombos.length
+            ? `<span class="strategy-combos">압축조합: ${esc(st.recommendedCombos.join(" · "))}</span>`
+            : "";
+          return `
+            <div class="strategy-strip ${isGo ? "go" : "pass"}">
+              <div class="strategy-top">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <span class="strategy-mode ${isGo ? "go" : "pass"}">${isGo ? "GO 승부" : "PASS 관전"}</span>
+                  <span class="strategy-reason">${esc(st.reason || "")}</span>
+                </div>
+                ${combosHtml}
+              </div>
+              <div class="strategy-roles">
+                <span class="role-chip core">🎯 진짜축: ${esc(fmtGates(st.coreGates))}</span>
+                <span class="role-chip value">💎 중배당가치: ${esc(fmtGates(st.valueGates))}</span>
+                ${st.jokerGates && st.jokerGates.length ? `<span class="role-chip joker">🃏 이변조커: ${esc(fmtGates(st.jokerGates))}</span>` : ""}
+                ${st.fadeGates && st.fadeGates.length ? `<span class="role-chip fade">🚫 위험인기: ${esc(fmtGates(st.fadeGates))}</span>` : ""}
+              </div>
+            </div>
+          `;
+        })()}
       `;
 
       if (race.result && Array.isArray(race.result.top3) && race.result.top3.length) {
@@ -1430,6 +1493,7 @@
             </div>
             <div class="info-strip ${riskStripCls}" style="font-size:12px;">${esc(riskStripText)}</div>
             <div class="m-detail-list">
+              ${r.tierLabel ? `<div class="m-detail-row"><span><strong>★ 3계층 역할</strong></span><strong>${renderTierBadge(r)} <small style="color:var(--text-muted)">${esc(r.tierReason || "")}</small></strong></div>` : ""}
               <div class="m-detail-row"><span><strong>★ 예상승률·공정배당</strong></span><strong class="num-green">${esc(r.fairWinPct)}% (공정 ${esc(r.fairOdds)}배)</strong></div>
               <div class="m-detail-row"><span>① 보정스피드 <small style="color:var(--text-muted)">높을수록↑</small></span><strong class="num-green">${esc(r.tasf)}</strong></div>
               <div class="m-detail-row"><span>② 전개유불리 <small style="color:var(--text-muted)">+유리</small></span><strong class="${signCls(r.pai)}">${esc(fmtSigned(r.pai))}</strong></div>
@@ -1459,6 +1523,7 @@
           </div>
         </div>
         <div class="info-strip ${riskStripCls}">${esc(riskStripText)}</div>
+        ${r.tierLabel ? `<div class="info-strip ${r.tier === "fade" ? "rose" : "green"}" style="font-size:12.5px;"><span><strong>★ 3계층 판별:</strong> ${renderTierBadge(r)} &nbsp; ${esc(r.tierReason || "")}</span><span>스피드 출처: ${esc(tasfSourceLabel(r.tasfSource))}${r.equip ? ` · 장구: ${esc(r.equip)}` : ""}</span></div>` : ""}
         <div class="info-strip green">
           <span><strong>★ 예상승률 · 공정배당</strong> &nbsp; <strong style="font-size:15px;">${esc(r.fairWinPct)}%</strong> (적정 공정배당 ${esc(r.fairOdds)}배)</span>
           <span style="font-size:12px;font-weight:500;">AI 계산 우승확률 ${esc(r.fairWinPct)}% · 실제 배당이 ${esc(r.fairOdds)}배보다 높으면 기대가치 유리</span>
@@ -1566,10 +1631,12 @@
                     <div>
                       <div>
                         <span class="horse-name">${esc(r.name)}</span>
-                        <span class="style-pill style-${esc(r.style || "선입")}">${esc(r.style || "-")}</span>
+                        <span class="style-pill style-${esc(r.style || "선입")}">${esc(r.style || "-")}</span>${renderTierBadge(r)}
                       </div>
                       <div class="horse-sub">R${esc(r.rating ?? 0)} · ${esc(r.weight ?? "-")}kg · ${esc(r.jockey || "-")}${
-                        r.jockeyChanged ? `<span class="jockey-chg">(교체)</span>` : ""
+                        r.jockeyPlaceRate ? `(${esc(r.jockeyPlaceRate)}%)` : ""
+                      }${r.jockeyChanged ? `<span class="jockey-chg">(교체)</span>` : ""}${
+                        r.equip ? `<span class="equip-tag">${esc(r.equip)}</span>` : ""
                       }</div>
                     </div>
                   </div>
@@ -1655,10 +1722,12 @@
                     <div>
                       <div>
                         <span class="horse-name">${esc(r.name)}</span>
-                        <span class="style-pill style-${esc(r.style || "선입")}">${esc(r.style || "-")}</span>
+                        <span class="style-pill style-${esc(r.style || "선입")}">${esc(r.style || "-")}</span>${renderTierBadge(r)}
                       </div>
                       <div class="horse-sub">R${esc(r.rating ?? 0)} · ${esc(r.weight ?? "-")}kg · ${esc(r.jockey || "-")}${
-                        r.jockeyChanged ? `<span class="jockey-chg">(교체)</span>` : ""
+                        r.jockeyPlaceRate ? `(${esc(r.jockeyPlaceRate)}%)` : ""
+                      }${r.jockeyChanged ? `<span class="jockey-chg">(교체)</span>` : ""}${
+                        r.equip ? `<span class="equip-tag">${esc(r.equip)}</span>` : ""
                       }</div>
                     </div>
                   </div>
@@ -1912,15 +1981,29 @@
     /* TAB 3: 검증·퀴즈 */
     function renderQuizTab() {
       const totalRaces = state.allRacesForDate.length;
-      const finishedRaces = state.allRacesForDate.filter((r) => r.status === "FINISHED").length;
-      const totalRunners = state.allRacesForDate.reduce((s, r) => s + (r.data?.runners || []).length, 0);
-      const volRaces = state.allRacesForDate.filter((r) => ["caution", "warning"].includes(normVolLevel(r.data?.volatility?.level))).length;
+      const finishedList = state.allRacesForDate.filter((r) => r.status === "FINISHED" && r.result?.top3?.length);
+      const goRaces = state.allRacesForDate.filter((r) => r.data?.strategy?.mode === "GO").length;
+      const fadeTotal = state.allRacesForDate.reduce((s, r) => s + (r.data?.strategy?.fadeGates?.length || 0), 0);
+
+      let coreTop3Hits = 0;
+      let comboHits = 0;
+      finishedList.forEach((r) => {
+        const top3Gates = (r.result.top3 || []).map((t) => Number(t.gate));
+        const top2Set = new Set(top3Gates.slice(0, 2));
+        const st = r.data?.strategy;
+        if (st?.coreGates?.length && top3Gates.includes(Number(st.coreGates[0]))) coreTop3Hits++;
+        if (st?.recommendedCombos?.some((c) => {
+          const [a, b] = c.split("-").map(Number);
+          return top2Set.has(a) && top2Set.has(b);
+        })) comboHits++;
+      });
+      const coreRate = finishedList.length ? `${Math.round((coreTop3Hits / finishedList.length) * 100)}% (${coreTop3Hits}/${finishedList.length})` : "집계 대기";
 
       document.getElementById("verifyKpis").innerHTML = `
-        <div class="card kpi-card"><div class="kpi-lbl">현재 일자 수집 경주</div><div class="kpi-val">${totalRaces}경주</div><div style="font-size:11.5px;color:var(--emerald);margin-top:2px;">공공데이터 자동 연동</div></div>
-        <div class="card kpi-card"><div class="kpi-lbl">확정 검증 경주</div><div class="kpi-val num-green">${finishedRaces}경주</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">일요일 성적 수집 후 자동 누적</div></div>
-        <div class="card kpi-card"><div class="kpi-lbl">변수 경보 경주</div><div class="kpi-val num-red">${volRaces}경주</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">6축 중첩 주의·경고</div></div>
-        <div class="card kpi-card"><div class="kpi-lbl">분석 출전마</div><div class="kpi-val">${totalRunners}두</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${esc(fmtDateDot(state.selectedDate))} 기준</div></div>
+        <div class="card kpi-card"><div class="kpi-lbl">수집 경주 / GO 승부</div><div class="kpi-val">${totalRaces}R <small style="color:var(--emerald)">(${goRaces} GO)</small></div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${esc(fmtDateDot(state.selectedDate))} · v3.0 3계층</div></div>
+        <div class="card kpi-card"><div class="kpi-lbl">진짜축 3착내 적중률</div><div class="kpi-val num-green">${esc(coreRate)}</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">일요일 밤 성적 수집 후 자동 집계</div></div>
+        <div class="card kpi-card"><div class="kpi-lbl">압축조합 복승 적중</div><div class="kpi-val num-purple">${finishedList.length ? `${comboHits}경주` : "집계 대기"}</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">3~4조합 추천 기준</div></div>
+        <div class="card kpi-card"><div class="kpi-lbl">포착된 위험 인기마</div><div class="kpi-val num-red">${fadeTotal}두</div><div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">고부중·피로·경합 거품 경보</div></div>
       `;
 
       buildNewQuiz();
