@@ -1327,8 +1327,8 @@ def collect_results(
     rows = fetch_kra_api(KRA_RACE_RESULT_URL, rc_date, meet, service_key, worker_url, admin_key)
     div_map = fetch_dividends(rc_date, meet, service_key, worker_url, admin_key) if (rows and include_dividends) else {}
 
-    runs: List[Dict[str, Any]] = []
-    horses_map: Dict[str, Dict[str, Any]] = {}
+    runs_by_rc: Dict[int, List[Dict[str, Any]]] = {}
+    horses_by_rc: Dict[int, Dict[str, Dict[str, Any]]] = {}
     race_groups: Dict[int, List[Dict[str, Any]]] = {}
 
     for row in rows:
@@ -1365,7 +1365,7 @@ def collect_results(
             "trainer": str(row.get("trName") or ""),
             "speed_rating": speed_rating,
         }
-        runs.append(run_item)
+        runs_by_rc.setdefault(rc_no, []).append(run_item)
 
         race_groups.setdefault(rc_no, []).append({
             "ord": ord_num,
@@ -1384,7 +1384,7 @@ def collect_results(
         })
 
         origin_val = str(row.get("prdCty") or row.get("birthPlace") or "").strip()
-        horses_map[hr_no] = {
+        horses_by_rc.setdefault(rc_no, {})[hr_no] = {
             "hr_no": hr_no,
             "hr_name": str(row.get("hrName") or ""),
             "origin": origin_val,
@@ -1398,11 +1398,21 @@ def collect_results(
             "profile_json": None,
         }
 
+    runs: List[Dict[str, Any]] = []
+    horses_map: Dict[str, Dict[str, Any]] = {}
     race_updates: List[Dict[str, Any]] = []
     for rc_no, items in sorted(race_groups.items()):
-        items_sorted = sorted(items, key=lambda x: (x["ord"] if x["ord"] > 0 else 99))
-        top3 = items_sorted[:3]
-        first_it = items_sorted[0]
+        # 미진행 경주 방어: KRA 성적 API는 출발 전 경주도 ord=0(출전제외=95) 빈 행을 내려줌
+        valid_finishers = [x for x in items if 1 <= x["ord"] <= 20]
+        ords_present = {x["ord"] for x in valid_finishers}
+        if not (1 in ords_present and 2 in ords_present):
+            print(f"[SKIP] {rc_date} meet={meet} {rc_no}R: 미확정/미진행 경주(1·2착 없음) 건너뜀")
+            continue
+
+        # 실제 완주마(1~20착) 우선 정렬, 출전제외/중지(0 또는 90+)는 하단으로
+        items_sorted = sorted(items, key=lambda x: (x["ord"] if 1 <= x["ord"] <= 20 else 999, x["gate"]))
+        top3 = sorted(valid_finishers, key=lambda x: x["ord"])[:3]
+        first_it = top3[0]
         race_updates.append({
             "race_id": f"{rc_date}_{meet}_{rc_no}",
             "rc_date": rc_date,
@@ -1422,6 +1432,11 @@ def collect_results(
                 ],
             },
         })
+        for ri in runs_by_rc.get(rc_no, []):
+            if 1 <= ri["ord"] <= 20:
+                runs.append(ri)
+        for h_no, h_obj in horses_by_rc.get(rc_no, {}).items():
+            horses_map[h_no] = h_obj
 
     return race_updates, runs, list(horses_map.values())
 
