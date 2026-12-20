@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: '실행 모드 (full | patch | results | backfill)'
+        description: '실행 모드 (full | patch | results | backfill | backtest)'
         required: true
         default: 'full'
         type: choice
@@ -21,13 +21,14 @@ on:
           - patch
           - results
           - backfill
+          - backtest
       rc_date:
         description: '특정 경주일자 수동 지정 (YYYYMMDD, 비워두면 자동 판별)'
         required: false
         default: ''
         type: string
       weeks:
-        description: 'backfill 모드 전용: 과거 몇 주치 성적을 채울지 (기본 8)'
+        description: 'backfill / backtest 전용: 과거 몇 주치 기간 (기본 8)'
         required: false
         default: '8'
         type: string
@@ -76,9 +77,9 @@ jobs:
             fi
           fi
           echo "Running KRA collector in mode: ${MODE}"
-          if [ "$MODE" = "backfill" ]; then
+          if [ "$MODE" = "backfill" ] || [ "$MODE" = "backtest" ]; then
             WEEKS="${INPUT_WEEKS:-8}"
-            python kra_quant_collector.py --mode backfill --weeks "$WEEKS"
+            python kra_quant_collector.py --mode "$MODE" --weeks "$WEEKS"
           elif [ -n "$INPUT_RC_DATE" ]; then
             python kra_quant_collector.py --mode "$MODE" --rc-date "$INPUT_RC_DATE"
           else
