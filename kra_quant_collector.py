@@ -396,7 +396,7 @@ def fetch_track_status(
     rows = fetch_kra_api_safe(
         f"경주로현황_{rc_date}_{meet}",
         KRA_TRACK_STATUS_URL,
-        {"meet": str(meet), "rc_date": rc_date},
+        {"meet": str(meet), "meas_date": rc_date},
         service_key, worker_url, admin_key,
         num_of_rows=50, max_pages=1,
     )
@@ -421,23 +421,25 @@ def fetch_track_status(
 def fetch_chulma_enrichment(
     rc_date: str, meet: int, service_key: str, worker_url: str, admin_key: str
 ) -> Dict[Tuple[int, str], Dict[str, Any]]:
-    """15160316 출전표정보에서 장구(+/-), 특이사항(취소/변경), 조교횟수, 출전주기를 수집합니다."""
+    """15160316 출전표정보(API78/chulmainfo)에서 장구(+/-), 특이사항(취소/변경), 조교횟수, 출전주기를 수집합니다."""
     rows = fetch_kra_api_safe(
         f"출전표정보_{rc_date}_{meet}",
         KRA_CHULMA_INFO_URL,
-        {"rccrs_cd": str(meet), "rc_date": rc_date},
+        {"rccrs_cd": str(meet), "race_dt": rc_date},
         service_key, worker_url, admin_key,
         num_of_rows=300, max_pages=2,
     )
     enriched: Dict[Tuple[int, str], Dict[str, Any]] = {}
     for row in rows:
-        rc_no = safe_int(row.get("rcNo") or row.get("rc_no"), 0)
+        rc_no = safe_int(row.get("raceNo") or row.get("rcNo") or row.get("rc_no"), 0)
+        gtno = safe_int(row.get("gtno") or row.get("chulNo"), 0)
         hr_no = str(row.get("hrNo") or row.get("hr_no") or "").strip()
-        if rc_no <= 0 or not hr_no:
+        hr_nm = str(row.get("hrnm") or row.get("hrName") or "").strip()
+        if rc_no <= 0:
             continue
         equip = str(row.get("equipCrs") or row.get("hrTool") or "").strip()
         spn = str(row.get("spn") or "").strip()
-        enriched[(rc_no, hr_no)] = {
+        info = {
             "equip": equip,
             "equipAdded": "+" in equip,
             "equipRemoved": "-" in equip,
@@ -447,6 +449,12 @@ def fetch_chulma_enrichment(
             "trainCount": safe_int(row.get("trngTcnt"), 0),
             "ptinCycl": safe_int(row.get("ptinCycl"), 0),
         }
+        if hr_no:
+            enriched[(rc_no, hr_no)] = info
+        if gtno > 0:
+            enriched[(rc_no, f"G:{gtno}")] = info
+        if hr_nm:
+            enriched[(rc_no, f"N:{hr_nm}")] = info
     return enriched
 
 
@@ -572,16 +580,16 @@ def fetch_dividends(
         rc_no = safe_int(row.get("rcNo"), 0)
         if rc_no <= 0:
             continue
-        pool = str(row.get("pool") or row.get("betType") or "").strip().upper()
-        rate = safe_float(row.get("div") or row.get("dividend") or row.get("winOdds"))
+        pool = str(row.get("pool") or row.get("poolNm") or row.get("betType") or "").strip().upper()
+        rate = safe_float(row.get("div") or row.get("rate") or row.get("odds") or row.get("dividend") or row.get("winOdds"))
         if not pool or rate is None:
             continue
         bucket = div_map.setdefault(rc_no, {})
         entry = {
             "rate": rate,
-            "chulNo1": safe_int(row.get("chulNo1") or row.get("chulNo"), 0),
-            "chulNo2": safe_int(row.get("chulNo2"), 0),
-            "chulNo3": safe_int(row.get("chulNo3"), 0),
+            "chulNo1": safe_int(row.get("chulNo1") or row.get("chulNo") or row.get("hrNo1"), 0),
+            "chulNo2": safe_int(row.get("chulNo2") or row.get("hrNo2"), 0),
+            "chulNo3": safe_int(row.get("chulNo3") or row.get("hrNo3"), 0),
         }
         bucket.setdefault(pool, []).append(entry)
     return div_map
@@ -771,11 +779,18 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
 
     fade_gates = {r["gate"] for r in fade_list}
 
-    # 2) 진짜 축(Core): 모델 승률 상위 중 Fade가 아니고 경고 없는 말 (1두 원칙, 박빙 시 최대 2두)
+    # 2) 진짜 축(Core): v3.1 실전/주심 기록(race/trial) 보유마 우선 — prior 추정마는 축마 승격 방지
     core_candidates = [
         r for r in prob_sorted
-        if r["gate"] not in fade_gates and r["risk"]["level"] != "warning"
+        if r["gate"] not in fade_gates
+        and r["risk"]["level"] != "warning"
+        and r.get("tasfSource") != "prior"
     ]
+    if not core_candidates:
+        core_candidates = [
+            r for r in prob_sorted
+            if r["gate"] not in fade_gates and r["risk"]["level"] != "warning"
+        ]
     if not core_candidates:
         core_candidates = [r for r in prob_sorted if r["gate"] not in fade_gates] or prob_sorted[:1]
 
@@ -884,15 +899,19 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
     elif len(value_gates) == 2 and fade_gate_list and len(combos) < 4:
         combos.append(f"{value_gates[0]}-{value_gates[1]}")
 
-    # Go / Pass 판정
+    # Go / Pass 판정 (v3.1: 혼전·기록부족 경주 관망 강화)
     top_prob = prob_sorted[0]["fairWinPct"]
-    has_debut_heavy = sum(1 for r in active if not r["recent5"]) >= len(active) * 0.6
-    if has_debut_heavy:
-        mode, reason = "PASS", "미출전 신마 비중 과다(데이터 부족)"
+    core_top_prob = core_list[0]["fairWinPct"] if core_list else 0.0
+    core_is_prior = bool(core_list and core_list[0].get("tasfSource") == "prior")
+    has_debut_heavy = sum(1 for r in active if not r["recent5"]) >= len(active) * 0.55
+    if has_debut_heavy or core_is_prior:
+        mode, reason = "PASS", "실전 기록 부족(신마·추정마 비중 과다)"
     elif top_prob >= 42.0 and not fade_gate_list:
         mode, reason = "PASS", "초저배당 압도적 1강(기대가치 부족)"
-    elif volatility["level"] == "warning" and not core_list:
-        mode, reason = "PASS", "초혼전 변수 경고(축마 부재)"
+    elif volatility["level"] == "warning" and core_top_prob < 18.0 and not fade_gate_list:
+        mode, reason = "PASS", "초혼전 변수 경고(확실한 축 부재)"
+    elif core_top_prob < 13.5 and not fade_gate_list:
+        mode, reason = "PASS", "상위권 혼전(압축 우위 부족)"
     elif fade_gate_list:
         mode, reason = "GO", f"위험 인기마({','.join(map(str, fade_gate_list))}번) 포착 — 중·고배당 승부"
     else:
@@ -974,7 +993,8 @@ def build_race_payload(
         hr_no = str(r.get("hrNo") or "").strip()
         gate_num = safe_int(r.get("chulNo"), idx + 1)
         past = history_map.get(hr_no, [])
-        extra = chulma_map.get((rc_no, hr_no), {})
+        hr_nm_key = str(r.get("hrName") or "").strip()
+        extra = chulma_map.get((rc_no, hr_no)) or chulma_map.get((rc_no, f"G:{gate_num}")) or chulma_map.get((rc_no, f"N:{hr_nm_key}")) or {}
         jk_chg = jockey_chg_map.get((rc_no, gate_num), {})
 
         # ① 보정스피드(TASF): 경마장·거리·함수율·부중 보정 + 최근성 가중
@@ -1018,7 +1038,7 @@ def build_race_payload(
         prev_jk_plc = prev_jk_st.get("placeRate", 19.0) if prev_jockey else jk_plc
         jockey_upgrade = round(jk_plc - prev_jk_plc, 1) if jockey_changed else 0.0
 
-        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — 상한 포화 해제 + 초반대비 보정
+        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — v3.1 거리별·함수율별 표준 G3F 보정
         s1f_vals = [safe_float(x.get("s1f")) for x in past if (safe_float(x.get("s1f")) or 0) > 5.0]
         g3f_vals = [safe_float(x.get("g3f")) for x in past if (safe_float(x.get("g3f")) or 0) > 20.0]
         avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (14.6 if meet == 2 else 13.8)
@@ -1028,11 +1048,43 @@ def build_race_payload(
         s1f_mid_cut = 14.9 if meet == 2 else 14.1
         style = "선행" if avg_s1f <= s1f_fast_cut else ("선입" if avg_s1f <= s1f_mid_cut else "추입")
 
-        base_g3f = 41.0 if meet == 2 else 38.5
-        # 막판 600m 절대 속도 + 초반 빠르게 뛰고도 버틴 보너스
-        pace_hold_bonus = max(-1.5, min(2.0, (s1f_mid_cut - avg_s1f) * 1.2))
-        fsi = round(((base_g3f / max(avg_g3f, 30.5)) * 100.0) + pace_hold_bonus, 1)
-        fsi = max(84.0, min(118.0, fsi))
+        def _std_g3f_for_run(r_meet: int, r_dist: int, r_moist: int) -> float:
+            if r_meet == 2:
+                anchors = [(800, 39.5), (900, 40.2), (1000, 41.0), (1110, 41.8), (1200, 42.3)]
+            else:
+                anchors = [(1000, 36.8), (1200, 37.8), (1300, 38.2), (1400, 38.6), (1600, 39.2), (1700, 39.5), (1800, 39.8), (2000, 40.3)]
+            d_val = r_dist if r_dist > 0 else dist
+            if d_val <= anchors[0][0]:
+                base = anchors[0][1]
+            elif d_val >= anchors[-1][0]:
+                base = anchors[-1][1]
+            else:
+                base = anchors[-1][1]
+                for idx_a in range(len(anchors) - 1):
+                    d0, t0 = anchors[idx_a]
+                    d1, t1 = anchors[idx_a + 1]
+                    if d0 <= d_val <= d1:
+                        base = t0 + (t1 - t0) * ((d_val - d0) / max(d1 - d0, 1))
+                        break
+            moist_adj = max(-0.6, min(0.3, (6.0 - float(r_moist)) * 0.04))
+            return base + moist_adj
+
+        run_fsi_ratios: List[float] = []
+        for px in past:
+            g3 = safe_float(px.get("g3f"))
+            if g3 and g3 > 20.0:
+                p_dist = safe_int(px.get("dist"), dist)
+                p_meet = safe_int(px.get("meet"), meet) or meet
+                p_moist = parse_moisture_from_track(px.get("track_cond"))
+                std_g3 = _std_g3f_for_run(p_meet, p_dist, p_moist)
+                run_fsi_ratios.append((std_g3 / max(g3, 31.0)) * 100.0)
+
+        pace_hold_bonus = max(-1.0, min(1.5, (s1f_mid_cut - avg_s1f) * 0.9))
+        if run_fsi_ratios:
+            fsi = round((sum(run_fsi_ratios) / len(run_fsi_ratios)) + pace_hold_bonus, 1)
+        else:
+            fsi = round(98.5 + pace_hold_bonus * 0.5, 1)
+        fsi = max(88.0, min(108.0, fsi))
 
         # ④ 직전편성(SOS)
         sos = 0.0
@@ -1143,28 +1195,30 @@ def build_race_payload(
         else:
             wt_term = (54.0 - x["weight"]) * 0.25
 
-        # 기수·조교사 실력 + 기수 업그레이드 + 신규 장구 + 컨디션
+        # v3.1 기수·조교사 실력(비중 상향) + 기수 업그레이드 + 신규 장구 + 컨디션 + prior 신뢰도 보정
         people_term = (
-            (x["jockeyPlaceRate"] - 19.0) * 0.14
-            + (x["trainerPlaceRate"] - 19.0) * 0.08
-            + max(-2.0, min(2.5, x["jockeyUpgrade"] * 0.18))
+            (x["jockeyPlaceRate"] - 19.0) * 0.28
+            + (x["trainerPlaceRate"] - 19.0) * 0.14
+            + max(-2.0, min(2.8, x["jockeyUpgrade"] * 0.20))
         )
         equip_term = 1.0 if x["equipAdded"] else 0.0
         bfi_term = 1.2 if x["bfiLevel"] == "good" else (-1.8 if x["bfiLevel"] == "warn" else 0.0)
-        rating_term = ((x["rating"] - race_avg_rating) * 0.06) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
+        rating_term = ((x["rating"] - race_avg_rating) * 0.07) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
+        prior_penalty = -1.8 if x.get("tasfSource") == "prior" else 0.0
 
         s = (
             0.42 * x["tasf"]
-            + 0.70 * x["pai"]
-            + 0.30 * (x["fsi"] - 100.0)
-            + 0.55 * x["sos"]
-            + 0.55 * x["gpb"]
-            + 0.08 * x["wis"]
+            + 0.55 * x["pai"]
+            + 0.14 * (x["fsi"] - 100.0)
+            + 0.20 * x["sos"]
+            + 0.50 * x["gpb"]
+            + 0.09 * x["wis"]
             + wt_term
             + people_term
             + equip_term
             + bfi_term
             + rating_term
+            + prior_penalty
         )
         model_scores.append(s)
 
@@ -1420,7 +1474,7 @@ def collect_results(
             "rc_no": rc_no,
             "dist": first_it["dist"],
             "grade": first_it["grade"],
-            "track_cond": first_it["track"],
+            "track_cond": (first_it["track"] if (first_it["track"] and "(0%)" not in first_it["track"]) else ""),
             "status": "FINISHED",
             "race_json": None,
             "result_json": {
