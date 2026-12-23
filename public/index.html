@@ -1058,6 +1058,12 @@
     .role-chip.value { border-color:#bfdbfe; color:#1d4ed8; }
     .role-chip.joker { border-color:#ddd6fe; color:#6d28d9; }
     .role-chip.fade { border-color:#fecdd3; color:#be123c; }
+    .sniper-pill { background:#fff7ed; color:#c2410c; border:1px solid #fdba74; }
+    .upset-strip { margin-top:8px; padding:10px 14px; border-radius:12px; border:1px solid #fdba74; background:linear-gradient(135deg,#fff7ed 0%,#fffbeb 100%); display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+    .upset-left { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .upset-badge { font-size:12px; font-weight:900; padding:3px 9px; border-radius:999px; background:#ea580c; color:#fff; letter-spacing:0.02em; }
+    .upset-snipers { font-size:13px; font-weight:800; color:#9a3412; }
+    .upset-tip { font-size:11.5px; font-weight:700; color:#c2410c; background:#fff; border:1px solid #fed7aa; padding:3px 9px; border-radius:8px; }
 
   </style>
 </head>
@@ -1274,9 +1280,16 @@
 
     
     function renderTierBadge(r) {
-      if (!r || !r.tierLabel) return "";
-      const cls = r.tier === "core" ? "tier-core" : r.tier === "value" ? "tier-value" : r.tier === "joker" ? "tier-joker" : r.tier === "fade" ? "tier-fade" : "";
-      return cls ? `<span class="tier-pill ${cls}" title="${esc(r.tierReason || "")}">${esc(r.tierLabel)}</span>` : "";
+      if (!r) return "";
+      let out = "";
+      if (r.tierLabel) {
+        const cls = r.tier === "core" ? "tier-core" : r.tier === "value" ? "tier-value" : r.tier === "joker" ? "tier-joker" : r.tier === "fade" ? "tier-fade" : "";
+        if (cls) out += `<span class="tier-pill ${cls}" title="${esc(r.tierReason || "")}">${esc(r.tierLabel)}</span>`;
+      }
+      if (r.sniperRank) {
+        out += `<span class="tier-pill sniper-pill" title="초고배당 이변 경보 저격 ${esc(r.sniperRank)}순위 (소액 단승)">🔥 저격${esc(r.sniperRank)}</span>`;
+      }
+      return out;
     }
 
     function tasfSourceLabel(src) {
@@ -1368,7 +1381,7 @@
         bar.innerHTML = meetRaces
           .map(
             (r) =>
-              `<button class="race-num-btn ${r.race_id === state.selectedRaceId ? "active" : ""}" data-raceid="${esc(r.race_id)}" type="button">${esc(r.rc_no)}경주</button>`
+              `<button class="race-num-btn ${r.race_id === state.selectedRaceId ? "active" : ""}" data-raceid="${esc(r.race_id)}" type="button">${esc(r.rc_no)}경주${r.data?.strategy?.upsetAlert?.active ? " 🔥" : ""}</button>`
           )
           .join("");
       }
@@ -1435,6 +1448,15 @@
                 ${st.fadeGates && st.fadeGates.length ? `<span class="role-chip fade">🚫 위험인기: ${esc(fmtGates(st.fadeGates))}</span>` : ""}
               </div>
             </div>
+            ${st.upsetAlert && st.upsetAlert.active ? `
+              <div class="upset-strip">
+                <div class="upset-left">
+                  <span class="upset-badge">🔥 초고배당 이변 경보 #${esc(st.upsetAlert.rank || 1)}</span>
+                  <span class="upset-snipers">🎯 저격 단승: ${(st.upsetAlert.sniperGates || []).map((g, i) => `${i + 1}순위 ${g}번`).join(" · ")}</span>
+                </div>
+                <span class="upset-tip">소액 단승(1~2구멍) 전용 · GO 예산과 분리</span>
+              </div>
+            ` : ""}
           `;
         })()}
       `;
