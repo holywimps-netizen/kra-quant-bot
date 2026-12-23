@@ -1615,7 +1615,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v3.3] 누수 0% 워크포워드 시뮬레이션 시작")
+    print(f"[BACKTEST v3.4-UPSET] 누수 0% 워크포워드 시뮬레이션 시작")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
@@ -1652,6 +1652,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         ("trainerPlaceRate", True), ("wbr", False), ("fsi", True),
         ("pai", True), ("gpb", True), ("sos", True), ("rating", True),
     ]
+    upset_day_records: Dict[str, List[Dict[str, Any]]] = {}
     feat_perf: Dict[str, Dict[str, Any]] = {
         f: {"win": 0, "top3": 0, "top3_pool": 0, "ret": 0.0} for f, _ in feats
     }
@@ -1803,6 +1804,87 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                             bucket["top3"] += 1
                             ms["core_top3"] += 1
 
+                    # [5] 하루 1~2경주 초고배당 이변 경보(UPSET) 검증용 데이터 적재
+                    active_r = [ru for ru in runners_scored if not ru.get("scratched")]
+                    debut_ratio = sum(1 for ru in active_r if not ru.get("recent5")) / max(len(active_r), 1)
+                    if len(active_r) >= 6 and debut_ratio < 0.55:
+                        tasf_sorted = sorted(active_r, key=lambda x: x["tasf"], reverse=True)
+                        tasf_gap = (tasf_sorted[0]["tasf"] - tasf_sorted[2]["tasf"]) if len(tasf_sorted) >= 3 else 9.9
+                        top_fair = max((x["fairWinPct"] for x in active_r), default=0.0)
+                        fade_cnt = len(st.get("fadeGates") or [])
+                        vol_cnt = rec.get("volatility", {}).get("activeCount", 0)
+                        front_cnt = sum(1 for x in active_r if x.get("style") == "선행")
+                        wts = [x.get("weight", 54.0) for x in active_r]
+                        wt_spread = (max(wts) - min(wts)) if wts else 0.0
+
+                        chaos = 0.0
+                        if tasf_gap <= 2.0:
+                            chaos += 4.0
+                        elif tasf_gap <= 3.0:
+                            chaos += 3.0
+                        if top_fair < 15.0:
+                            chaos += 4.5
+                        elif top_fair < 18.0:
+                            chaos += 3.0
+                        if fade_cnt >= 2:
+                            chaos += 3.0
+                        elif fade_cnt == 1:
+                            chaos += 1.5
+                        if vol_cnt >= 4:
+                            chaos += 4.0
+                        elif vol_cnt >= 3:
+                            chaos += 2.5
+                        if front_cnt >= 3:
+                            chaos += 2.0
+                        if wt_spread >= 4.0:
+                            chaos += 1.5
+                        if mode == "PASS":
+                            chaos += 1.0
+
+                        # 대중 인기 근사 상위 2두(레이팅+tasf) 및 fade 제외 후 초고배당 저격마 점수 산출
+                        pop_top2 = {x["gate"] for x in sorted(active_r, key=lambda z: (z["rating"], z["tasf"]), reverse=True)[:2]}
+                        tasf_top5 = {x["gate"] for x in tasf_sorted[:5]}
+                        fade_set = set(st.get("fadeGates") or [])
+                        sniper_scored = []
+                        for ru in active_r:
+                            if ru["gate"] in pop_top2 or ru["gate"] in fade_set:
+                                continue
+                            sc = ru["fairWinPct"] * 0.4
+                            if ru["gate"] in tasf_top5:
+                                sc += 4.0
+                            if (dist >= 1700 and ru["weight"] <= 54.0) or (dist < 1700 and ru["weight"] <= 53.0):
+                                sc += 2.8
+                            if ru["gate"] <= 4:
+                                sc += 1.5
+                            if ru["pai"] >= 2.0:
+                                sc += 2.5
+                            if ru["gpb"] >= 1.0:
+                                sc += 1.5
+                            if ru["wis"] >= 8:
+                                sc += 2.0
+                            if ru.get("jockeyUpgrade", 0.0) >= 3.0:
+                                sc += 2.0
+                            if ru.get("risk", {}).get("level") == "warning":
+                                sc -= 2.5
+                            sniper_scored.append((sc, int(ru["gate"])))
+                        sniper_scored.sort(key=lambda z: (z[0], -z[1]), reverse=True)
+                        sniper_gates = [g for _, g in sniper_scored[:3]]
+
+                        upset_day_records.setdefault(rc_date, []).append({
+                            "rc_date": rc_date,
+                            "meet": meet,
+                            "rc_no": rc_no,
+                            "mode": mode,
+                            "chaos": chaos,
+                            "win_gate": win_gate,
+                            "win_odds": win_odds_map.get(win_gate, 0.0),
+                            "top2_set": top2_set,
+                            "top3_gates": set(top3_gates),
+                            "core_gate": int(core_gates[0]) if core_gates else None,
+                            "sniper_gates": sniper_gates,
+                            "div_entry": div_map.get(rc_no, {}),
+                        })
+
                     # 단독 지표 예측력 집계
                     for fname, rev in feats:
                         s_list = sorted(
@@ -1863,7 +1945,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
 
     print("")
     print("======================================================================")
-    print(f"[BACKTEST v3.2 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
+    print(f"[BACKTEST v3.4-UPSET 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
     print("======================================================================")
     print("[1] 3계층 역할별 성적")
     print(f"  {'역할':8} | {'두수':5} | {'1착률':8} | {'2착내':8} | {'3착내':8} | {'단승회수율'}")
@@ -1897,6 +1979,85 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
     for fname, _ in feats:
         fp = feat_perf[fname]
         print(f"  {fname:17} | {fp['win']/eval_races*100:8.1f}%  | {fp['top3']/eval_races*100:8.1f}%  | {fp['top3_pool']/(eval_races*3)*100:10.1f}%  | {fp['ret']/eval_races*100:7.1f}%")
+
+    print("")
+    print("[5] 하루 1~2경주 초고배당 이변 경보(UPSET) & 저격마 검증 (전 경마장 / 서울·제주)")
+    upset_all = []
+    normal_all = []
+    for d_key, recs in sorted(upset_day_records.items()):
+        recs_sorted = sorted(recs, key=lambda x: x["chaos"], reverse=True)
+        picked = [r for r in recs_sorted if r["chaos"] >= 7.0][:2]
+        picked_keys = {(r["meet"], r["rc_no"]) for r in picked}
+        for r in recs:
+            if (r["meet"], r["rc_no"]) in picked_keys:
+                upset_all.append(r)
+            else:
+                normal_all.append(r)
+
+    def _summarize_upset(label: str, subset: List[Dict[str, Any]], baseline: List[Dict[str, Any]]) -> None:
+        if not subset:
+            print(f"  {label}: 대상 경주 없음")
+            return
+        n = len(subset)
+        u10 = sum(1 for r in subset if r["win_odds"] >= 10.0)
+        u20 = sum(1 for r in subset if r["win_odds"] >= 20.0)
+        avg_w = sum(r["win_odds"] for r in subset) / n
+        bn = len(baseline) or 1
+        b10 = sum(1 for r in baseline if r["win_odds"] >= 10.0)
+        b20 = sum(1 for r in baseline if r["win_odds"] >= 20.0)
+        b_avg = sum(r["win_odds"] for r in baseline) / bn
+        print(f"  [{label}] 이변경보 {n}R (평균우승배당 {avg_w:.1f}배 | 10배+ {u10/n*100:.1f}% | 20배+ {u20/n*100:.1f}%) vs 일반 {len(baseline)}R (평균 {b_avg:.1f}배 | 10배+ {b10/bn*100:.1f}% | 20배+ {b20/bn*100:.1f}%)")
+
+        for k in (2, 3):
+            bets = 0
+            wins = 0
+            w10 = 0
+            w20 = 0
+            top3_h = 0
+            ret = 0.0
+            for r in subset:
+                picks = r["sniper_gates"][:k]
+                bets += len(picks)
+                for g in picks:
+                    if g == r["win_gate"]:
+                        wins += 1
+                        ret += r["win_odds"]
+                        if r["win_odds"] >= 10.0:
+                            w10 += 1
+                        if r["win_odds"] >= 20.0:
+                            w20 += 1
+                    if g in r["top3_gates"]:
+                        top3_h += 1
+            roi = (ret / max(bets, 1)) * 100.0
+            print(f"    - 저격마 Top{k} 단승 ({bets}구멍): 1착 {wins}회(10배+ {w10} / 20배+ {w20}) | 3착내 {top3_h}/{bets}({top3_h/max(bets,1)*100:.1f}%) | 단승ROI {roi:5.1f}%")
+
+        # 저격마 3두 박스 복승(3조합) & 축1-저격3 복승(3조합)
+        box_bets, box_hits, box_ret = 0, 0, 0.0
+        mix_bets, mix_hits, mix_ret = 0, 0, 0.0
+        for r in subset:
+            sg = r["sniper_gates"][:3]
+            if len(sg) >= 2:
+                pairs = [(sg[i], sg[j]) for i in range(len(sg)) for j in range(i + 1, len(sg))]
+                box_bets += len(pairs)
+                for a, b in pairs:
+                    if a in r["top2_set"] and b in r["top2_set"]:
+                        box_hits += 1
+                        box_ret += _extract_quinella_dividend(r["div_entry"], a, b)
+                        break
+            if r["core_gate"] is not None:
+                cg = r["core_gate"]
+                m_pairs = [(cg, g) for g in sg if g != cg]
+                mix_bets += len(m_pairs)
+                for a, b in m_pairs:
+                    if a in r["top2_set"] and b in r["top2_set"]:
+                        mix_hits += 1
+                        mix_ret += _extract_quinella_dividend(r["div_entry"], a, b)
+                        break
+        print(f"    - 저격3두 박스복승 ({box_bets}조합): 적중 {box_hits}회 | 복승ROI {box_ret/max(box_bets,1)*100:5.1f}%")
+        print(f"    - 축1-저격3 복승  ({mix_bets}조합): 적중 {mix_hits}회 | 복승ROI {mix_ret/max(mix_bets,1)*100:5.1f}%")
+
+    _summarize_upset("전 경마장", upset_all, normal_all)
+    _summarize_upset("서울·제주만", [r for r in upset_all if r["meet"] in (1, 2)], [r for r in normal_all if r["meet"] in (1, 2)])
     print("======================================================================")
 
 
