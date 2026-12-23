@@ -2008,7 +2008,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         b_avg = sum(r["win_odds"] for r in baseline) / bn
         print(f"  [{label}] 이변경보 {n}R (평균우승배당 {avg_w:.1f}배 | 10배+ {u10/n*100:.1f}% | 20배+ {u20/n*100:.1f}%) vs 일반 {len(baseline)}R (평균 {b_avg:.1f}배 | 10배+ {b10/bn*100:.1f}% | 20배+ {b20/bn*100:.1f}%)")
 
-        for k in (2, 3):
+        for k in (1, 2, 3):
             bets = 0
             wins = 0
             w10 = 0
@@ -2059,6 +2059,145 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
     _summarize_upset("전 경마장", upset_all, normal_all)
     _summarize_upset("서울·제주만", [r for r in upset_all if r["meet"] in (1, 2)], [r for r in normal_all if r["meet"] in (1, 2)])
     print("======================================================================")
+
+
+
+def compute_upset_metrics(
+    runners_scored: List[Dict[str, Any]],
+    dist: int,
+    volatility: Dict[str, Any],
+    strategy: Dict[str, Any],
+) -> Tuple[float, List[int], Dict[str, str]]:
+    """v3.4 초고배당 이변 경보(UPSET) 난이도 점수 및 저격마 Top 3 추출."""
+    active_r = [ru for ru in runners_scored if not ru.get("scratched")]
+    debut_ratio = sum(1 for ru in active_r if not ru.get("recent5")) / max(len(active_r), 1)
+    if len(active_r) < 6 or debut_ratio >= 0.55:
+        return 0.0, [], {}
+
+    tasf_sorted = sorted(active_r, key=lambda x: x["tasf"], reverse=True)
+    tasf_gap = (tasf_sorted[0]["tasf"] - tasf_sorted[2]["tasf"]) if len(tasf_sorted) >= 3 else 9.9
+    top_fair = max((x["fairWinPct"] for x in active_r), default=0.0)
+    fade_cnt = len(strategy.get("fadeGates") or [])
+    vol_cnt = volatility.get("activeCount", 0)
+    front_cnt = sum(1 for x in active_r if x.get("style") == "선행")
+    wts = [x.get("weight", 54.0) for x in active_r]
+    wt_spread = (max(wts) - min(wts)) if wts else 0.0
+    mode = strategy.get("mode", "PASS")
+
+    chaos = 0.0
+    if tasf_gap <= 2.0:
+        chaos += 4.0
+    elif tasf_gap <= 3.0:
+        chaos += 3.0
+    if top_fair < 15.0:
+        chaos += 4.5
+    elif top_fair < 18.0:
+        chaos += 3.0
+    if fade_cnt >= 2:
+        chaos += 3.0
+    elif fade_cnt == 1:
+        chaos += 1.5
+    if vol_cnt >= 4:
+        chaos += 4.0
+    elif vol_cnt >= 3:
+        chaos += 2.5
+    if front_cnt >= 3:
+        chaos += 2.0
+    if wt_spread >= 4.0:
+        chaos += 1.5
+    if mode == "PASS":
+        chaos += 1.0
+
+    pop_top2 = {x["gate"] for x in sorted(active_r, key=lambda z: (z["rating"], z["tasf"]), reverse=True)[:2]}
+    tasf_top5 = {x["gate"] for x in tasf_sorted[:5]}
+    fade_set = set(strategy.get("fadeGates") or [])
+    sniper_scored = []
+    sniper_reasons: Dict[str, str] = {}
+    for ru in active_r:
+        if ru["gate"] in pop_top2 or ru["gate"] in fade_set:
+            continue
+        sc = ru["fairWinPct"] * 0.4
+        rsn = []
+        if ru["gate"] in tasf_top5:
+            sc += 4.0
+            rsn.append("스피드 상위권")
+        if (dist >= 1700 and ru["weight"] <= 54.0) or (dist < 1700 and ru["weight"] <= 53.0):
+            sc += 2.8
+            rsn.append(f"경량 {ru['weight']:.1f}kg")
+        if ru["gate"] <= 4:
+            sc += 1.5
+            rsn.append("안쪽 게이트")
+        if ru["pai"] >= 2.0:
+            sc += 2.5
+            rsn.append(f"전개이득({ru['pai']:+.1f})")
+        if ru["gpb"] >= 1.0:
+            sc += 1.5
+        if ru["wis"] >= 8:
+            sc += 2.0
+            rsn.append(f"조교상승({ru['wis']:+d})")
+        if ru.get("jockeyUpgrade", 0.0) >= 3.0:
+            sc += 2.0
+            rsn.append("강기수교체")
+        if ru.get("risk", {}).get("level") == "warning":
+            sc -= 2.5
+        sniper_scored.append((sc, int(ru["gate"]), " · ".join(rsn[:2]) or "혼전 저평가"))
+
+    sniper_scored.sort(key=lambda z: (z[0], -z[1]), reverse=True)
+    top3 = sniper_scored[:3]
+    gates = [g for _, g, _ in top3]
+    for _, g, txt in top3:
+        sniper_reasons[str(g)] = txt
+    return round(chaos, 1), gates, sniper_reasons
+
+
+def apply_daily_upset_alerts(all_races: List[Dict[str, Any]]) -> None:
+    """일자별 서울·제주 경주 중 이변 확률 최상위 1~2경주에 초고배당 이변 경보(upsetAlert) 태깅."""
+    by_date: Dict[str, List[Dict[str, Any]]] = {}
+    for item in all_races:
+        if not isinstance(item.get("race_json"), dict):
+            continue
+        by_date.setdefault(str(item.get("rc_date") or ""), []).append(item)
+
+    for rc_date, items in by_date.items():
+        candidates = []
+        for item in items:
+            rj = item["race_json"]
+            st = rj.get("strategy")
+            if not isinstance(st, dict):
+                continue
+            # 초기화
+            st["upsetAlert"] = {"active": False}
+            for ru in rj.get("runners", []):
+                ru.pop("sniperRank", None)
+            # 371경주 실증 기준 서울(1)·제주(2) 우선 공략 (부경 제외)
+            if safe_int(item.get("meet"), 0) not in (1, 2):
+                continue
+            chaos, snipers, reasons = compute_upset_metrics(
+                rj.get("runners", []),
+                safe_int(item.get("dist"), 1200),
+                rj.get("volatility", {}),
+                st,
+            )
+            if chaos >= 7.0 and len(snipers) >= 2:
+                candidates.append((chaos, item, snipers, reasons))
+
+        candidates.sort(key=lambda z: (z[0], -safe_int(z[1].get("rc_no"), 99)), reverse=True)
+        for rank_idx, (chaos, item, snipers, reasons) in enumerate(candidates[:2], start=1):
+            rj = item["race_json"]
+            top2 = snipers[:2]
+            rj["strategy"]["upsetAlert"] = {
+                "active": True,
+                "rank": rank_idx,
+                "chaosScore": chaos,
+                "sniperGates": top2,
+                "sniperAll3": snipers[:3],
+                "sniperReasons": reasons,
+                "tip": "서울·제주 하루 1~2경주 한정 — 저격 1·2순위 소액 단승 추천 (GO 예산과 분리)",
+            }
+            for ru in rj.get("runners", []):
+                g = safe_int(ru.get("gate"), -1)
+                if g in top2:
+                    ru["sniperRank"] = top2.index(g) + 1
 
 
 # ============================================================================
@@ -2152,6 +2291,9 @@ def main() -> int:
                         trial_map=trial_map,
                     )
                 )
+
+    if args.mode in ("full", "patch") and all_races:
+        apply_daily_upset_alerts(all_races)
 
     if not all_races and not all_horses and not all_horse_runs:
         print(f"[INFO] 동기화할 데이터가 없습니다. dates={target_dates}, mode={args.mode}")
