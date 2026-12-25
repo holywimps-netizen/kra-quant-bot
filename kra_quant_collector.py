@@ -1074,9 +1074,29 @@ def build_race_payload(
         prev_jk_plc = prev_jk_st.get("placeRate", 19.0) if prev_jockey else jk_plc
         jockey_upgrade = round(jk_plc - prev_jk_plc, 1) if jockey_changed else 0.0
 
-        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — v3.6 제주마 실측 구간기록 기준 보정
+        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — v3.6 서울·부경 G3F 누적시간→구간기록 변환 + 제주마 실측 기준
+        def _normalize_g3f(px: Dict[str, Any], fallback_meet: int) -> Optional[float]:
+            raw_g3 = safe_float(px.get("g3f"))
+            if not raw_g3 or raw_g3 <= 15.0:
+                return None
+            p_meet = safe_int(px.get("meet"), fallback_meet) or fallback_meet
+            p_rc_time = safe_float(px.get("rc_time"))
+            if p_meet != 2 and p_rc_time and p_rc_time > 45.0:
+                # KRA API의 seG3fAccTime/buG3fAccTime은 출발~600m전 누적시간 → 실제 막판 600m(rc_time - acc) 변환
+                cand = p_rc_time - raw_g3
+                if 32.0 <= cand <= 46.0:
+                    return round(cand, 1)
+                if 32.0 <= raw_g3 <= 46.0:
+                    return round(raw_g3, 1)
+                return None
+            if p_meet == 2 and p_rc_time and p_rc_time > 50.0:
+                cand = p_rc_time - raw_g3
+                if 44.0 <= cand <= 58.0 and not (44.0 <= raw_g3 <= 58.0):
+                    return round(cand, 1)
+            return round(raw_g3, 1) if raw_g3 > 20.0 else None
+
         s1f_vals = [safe_float(x.get("s1f")) for x in past if (safe_float(x.get("s1f")) or 0) > 5.0]
-        g3f_vals = [safe_float(x.get("g3f")) for x in past if (safe_float(x.get("g3f")) or 0) > 20.0]
+        g3f_vals = [g for g in (_normalize_g3f(x, meet) for x in past) if g is not None]
         avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (17.6 if meet == 2 else 13.8)
         avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (50.4 if meet == 2 else 38.5)
 
@@ -1113,7 +1133,7 @@ def build_race_payload(
 
         run_fsi_ratios: List[float] = []
         for px in past:
-            g3 = safe_float(px.get("g3f"))
+            g3 = _normalize_g3f(px, meet)
             if g3 and g3 > 20.0:
                 p_dist = safe_int(px.get("dist"), dist)
                 p_meet = safe_int(px.get("meet"), meet) or meet
