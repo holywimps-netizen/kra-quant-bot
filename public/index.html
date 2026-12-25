@@ -1051,7 +1051,9 @@
     .strategy-mode.go { background:#059669; color:#fff; }
     .strategy-mode.pass { background:#d97706; color:#fff; }
     .strategy-reason { font-size:13px; font-weight:700; color:#0f172a; }
-    .strategy-combos { font-size:12.5px; font-weight:800; color:#047857; background:#fff; border:1px solid #a7f3d0; padding:4px 10px; border-radius:8px; }
+    .strategy-combos { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:12px; font-weight:800; color:#047857; background:#fff; border:1px solid #a7f3d0; padding:5px 10px; border-radius:8px; }
+    .combo-pill { display:inline-flex; align-items:center; gap:4px; background:#ecfdf5; border:1px solid #6ee7b7; border-radius:6px; padding:2px 7px; font-size:12px; color:#065f46; }
+    .combo-ev { font-size:10.5px; font-weight:700; color:#0f766e; opacity:.9; }
     .strategy-roles { display:flex; flex-wrap:wrap; gap:6px; font-size:12px; }
     .role-chip { background:#fff; border:1px solid var(--border); border-radius:8px; padding:4px 9px; font-weight:700; color:#334155; }
     .role-chip.core { border-color:#a7f3d0; color:#047857; }
@@ -1429,9 +1431,14 @@
           if (!st) return "";
           const isGo = String(st.mode || "").toUpperCase() === "GO";
           const fmtGates = (arr) => (Array.isArray(arr) && arr.length ? arr.map((g) => g + "번").join(", ") : "없음");
-          const combosHtml = Array.isArray(st.recommendedCombos) && st.recommendedCombos.length
-            ? `<span class="strategy-combos">압축조합: ${esc(st.recommendedCombos.join(" · "))}</span>`
-            : "";
+          const comboDetails = Array.isArray(st.comboDetails) && st.comboDetails.length ? st.comboDetails : null;
+          const combosHtml = comboDetails
+            ? `<div class="strategy-combos"><span>압축복승:</span>${comboDetails.map((cd) =>
+                `<span class="combo-pill">${esc(cd.combo)} <span class="combo-ev">(공정 ${esc(cd.fairQnlOdds)}배 · +EV ${esc(cd.ev12Target)}배+)</span></span>`
+              ).join("")}</div>`
+            : (Array.isArray(st.recommendedCombos) && st.recommendedCombos.length
+                ? `<span class="strategy-combos">압축복승: ${esc(st.recommendedCombos.join(" · "))}</span>`
+                : "");
           return `
             <div class="strategy-strip ${isGo ? "go" : "pass"}">
               <div class="strategy-top">
