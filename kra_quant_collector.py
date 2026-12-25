@@ -1109,6 +1109,8 @@ def build_race_payload(
         else:
             s1f_fast_cut, s1f_mid_cut = 13.6, 14.1
         style = "선행" if avg_s1f <= s1f_fast_cut else ("선입" if avg_s1f <= s1f_mid_cut else "추입")
+        # v3.6 선행·선입 겸용(자유형) 여부: 과거 경주 중 선입 구간(s1f > s1f_fast_cut) 주행 이력 존재 시 True
+        can_stalk = bool(s1f_vals and any(v > s1f_fast_cut for v in s1f_vals))
 
         def _std_g3f_for_run(r_meet: int, r_dist: int, r_moist: int) -> float:
             if r_meet == 2:
@@ -1212,6 +1214,7 @@ def build_race_payload(
             "daysSince": days_since,
             "wis": wis,
             "s1f": avg_s1f,
+            "canStalk": can_stalk,
             "g3f": avg_g3f,
             "distChange": dist_change,
             "recent5": [safe_int(x.get("ord"), 9) for x in past[:5]],
@@ -1228,14 +1231,20 @@ def build_race_payload(
             continue
         if front_count >= 4:
             if x["style"] == "선행":
-                x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1)
+                if x.get("canStalk") and x["gate"] <= 6:
+                    x["pai"] = -1.8
+                else:
+                    x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1)
             elif x["style"] == "추입":
                 x["pai"] = 4.5
             else:  # 선입: 황금 2선 포켓(1~6번) 가산, 외곽(8번↑) 감점
                 x["pai"] = 3.4 if x["gate"] <= 6 else (2.2 if x["gate"] == 7 else 1.0)
         elif front_count == 3:
             if x["style"] == "선행":
-                x["pai"] = round(-4.2 - (0.4 if x["gate"] >= 8 else 0.0), 1)
+                if x.get("canStalk") and x["gate"] <= 6:
+                    x["pai"] = -1.2
+                else:
+                    x["pai"] = round(-4.2 - (0.4 if x["gate"] >= 8 else 0.0), 1)
             elif x["style"] == "추입":
                 x["pai"] = 3.2
             else:  # 선입: 3선행 경합 시 안쪽·중간(1~6번) 가산, 외곽(8번↑) 감점
