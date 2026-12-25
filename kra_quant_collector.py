@@ -749,7 +749,7 @@ def eval_race_6axes(runners: List[Dict[str, Any]], track_moisture: int) -> Dict[
     return {"level": level, "activeCount": active_cnt, "axes": axes}
 
 
-def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: Dict[str, Any]) -> Dict[str, Any]:
+def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: Dict[str, Any], meet: int = 0) -> Dict[str, Any]:
     """
     3계층 역할 자동 판별:
     - core (진짜 축 1~2두): 모델 승률 상위 + 6축 경고 없음 + 장거리 고부중 결함 없음
@@ -944,24 +944,75 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
     else:
         mode, reason = "GO", f"{main_core}번 진짜축(스피드 검증) 중심 {len(combos)}조합 압축 승부"
 
-    # Harville 공정 복승확률·공정 복승배당 산출 (읽기 전용 메타데이터 — 기존 추천 조합 불변)
+    # Harville 공정 복승확률·공정 복승배당 산출 헬퍼
     prob_by_gate = {int(r["gate"]): max(float(r.get("fairWinPct") or 0.0) / 100.0, 0.001) for r in active}
+
+    def _build_combo_detail(cb_str: str) -> Optional[Dict[str, Any]]:
+        parts = [int(z) for z in str(cb_str).split("-") if z.isdigit()]
+        if len(parts) != 2:
+            return None
+        pa = prob_by_gate.get(parts[0], 0.01)
+        pb = prob_by_gate.get(parts[1], 0.01)
+        q_prob = (pa * pb / max(1.0 - pa, 0.05)) + (pb * pa / max(1.0 - pb, 0.05))
+        q_prob = max(0.001, min(0.95, q_prob))
+        fair_q_odds = round(1.0 / q_prob, 1)
+        return {
+            "combo": cb_str,
+            "fairQnlPct": round(q_prob * 100.0, 2),
+            "fairQnlOdds": fair_q_odds,
+            "ev12Target": round(fair_q_odds * 1.2, 1),
+        }
+
     final_combos = combos[:4]
+
+    # [서울 전용 격리 블록: meet == 1] 부경(meet==3)·제주(meet==2)는 단 한 줄도 영향 없음
+    if meet == 1:
+        # 1) 서울은 조커(20배+ 14.6%) 배제 -> 상위 3두 삼각박스(Core1 + Core2/V1 + V2)로 전환
+        seoul_pool: List[int] = []
+        for g in core_gates + value_gates:
+            if g not in seoul_pool:
+                seoul_pool.append(g)
+            if len(seoul_pool) == 3:
+                break
+        if len(seoul_pool) == 3:
+            raw_seoul_combos = [
+                f"{seoul_pool[0]}-{seoul_pool[1]}",
+                f"{seoul_pool[0]}-{seoul_pool[2]}",
+                f"{seoul_pool[1]}-{seoul_pool[2]}",
+            ]
+        else:
+            raw_seoul_combos = [f"{main_core}-{g}" for g in value_gates[:2]]
+
+        # 2) 서울 전용 사전 Harville 공정배당 적정 구간(6.5~22.0배) 필터 (저배당 쏠림·고배당 조커 함정 동시 차단)
+        filtered_seoul: List[str] = []
+        for cb in raw_seoul_combos:
+            det = _build_combo_detail(cb)
+            if det and 6.5 <= det["fairQnlOdds"] <= 22.0:
+                filtered_seoul.append(cb)
+        final_combos = filtered_seoul if filtered_seoul else raw_seoul_combos
+
+        # 3) 서울 전용 GO 정예 게이트 강화 (과잉 진입 압축)
+        tasf_top2_gates = {r["gate"] for r in sorted(active, key=lambda x: x["tasf"], reverse=True)[:2]}
+        core_in_tasf_top2 = bool(core_list and core_list[0]["gate"] in tasf_top2_gates)
+        if mode == "GO":
+            if not filtered_seoul:
+                mode, reason = "PASS", "서울 복승 적정 공정배당대(6.5~22배) 부재 — 관망"
+            elif top_prob >= 36.0 and not fade_gate_list:
+                mode, reason = "PASS", "서울 인기 독주 저배당 경주(공정승률 36%+) — 관망"
+            elif not fade_gate_list and (not core_in_tasf_top2 or core_top_prob < 18.0):
+                mode, reason = "PASS", "서울 스피드(TASF) 상위2·확신도 기준 미달 — 정예 관망"
+            else:
+                mode = "GO"
+                if fade_gate_list:
+                    reason = f"서울 위험인기({','.join(map(str, fade_gate_list))}번) 포착 — 삼각박스 {len(final_combos)}조합"
+                else:
+                    reason = f"서울 {main_core}번 축 삼각박스 {len(final_combos)}조합(6.5~22배 중배당)"
+
     combo_details: List[Dict[str, Any]] = []
     for cb in final_combos:
-        parts = [int(z) for z in str(cb).split("-") if z.isdigit()]
-        if len(parts) == 2:
-            pa = prob_by_gate.get(parts[0], 0.01)
-            pb = prob_by_gate.get(parts[1], 0.01)
-            q_prob = (pa * pb / max(1.0 - pa, 0.05)) + (pb * pa / max(1.0 - pb, 0.05))
-            q_prob = max(0.001, min(0.95, q_prob))
-            fair_q_odds = round(1.0 / q_prob, 1)
-            combo_details.append({
-                "combo": cb,
-                "fairQnlPct": round(q_prob * 100.0, 2),
-                "fairQnlOdds": fair_q_odds,
-                "ev12Target": round(fair_q_odds * 1.2, 1),
-            })
+        det = _build_combo_detail(cb)
+        if det:
+            combo_details.append(det)
 
     return {
         "mode": mode,
@@ -1428,7 +1479,7 @@ def build_race_payload(
             x["fairOdds"] = round(100.0 / max(pct, 0.5), 1)
 
     volatility = eval_race_6axes(scored, track_moisture)
-    strategy = assign_3tier_strategy(scored, dist, volatility)
+    strategy = assign_3tier_strategy(scored, dist, volatility, meet=meet)
 
     return {
         "race_id": race_id,
