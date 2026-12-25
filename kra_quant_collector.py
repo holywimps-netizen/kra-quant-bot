@@ -944,6 +944,25 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
     else:
         mode, reason = "GO", f"{main_core}번 진짜축(스피드 검증) 중심 {len(combos)}조합 압축 승부"
 
+    # Harville 공정 복승확률·공정 복승배당 산출 (읽기 전용 메타데이터 — 기존 추천 조합 불변)
+    prob_by_gate = {int(r["gate"]): max(float(r.get("fairWinPct") or 0.0) / 100.0, 0.001) for r in active}
+    final_combos = combos[:4]
+    combo_details: List[Dict[str, Any]] = []
+    for cb in final_combos:
+        parts = [int(z) for z in str(cb).split("-") if z.isdigit()]
+        if len(parts) == 2:
+            pa = prob_by_gate.get(parts[0], 0.01)
+            pb = prob_by_gate.get(parts[1], 0.01)
+            q_prob = (pa * pb / max(1.0 - pa, 0.05)) + (pb * pa / max(1.0 - pb, 0.05))
+            q_prob = max(0.001, min(0.95, q_prob))
+            fair_q_odds = round(1.0 / q_prob, 1)
+            combo_details.append({
+                "combo": cb,
+                "fairQnlPct": round(q_prob * 100.0, 2),
+                "fairQnlOdds": fair_q_odds,
+                "ev12Target": round(fair_q_odds * 1.2, 1),
+            })
+
     return {
         "mode": mode,
         "reason": reason,
@@ -951,7 +970,8 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
         "fadeGates": fade_gate_list,
         "valueGates": value_gates,
         "jokerGates": joker_gates,
-        "recommendedCombos": combos[:4],
+        "recommendedCombos": final_combos,
+        "comboDetails": combo_details,
     }
 
 
@@ -1783,6 +1803,20 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         s: {"races": 0, "go": 0, "core_win": 0, "core_ret": 0.0, "tasf1_win": 0, "tasf1_ret": 0.0}
         for s in ("winter", "non_winter")
     }
+    # [7] 복승(QNL) 심층 검증 통계 (경마장별 × 패턴별 / 사전 Harville 공정배당 구간별 / 적중 배당대 분포)
+    qnl_patterns = ("cur_rec", "core_val2", "tri_box3", "tasf_box3")
+    qnl_fair_bins = ("low_lt8", "mid_8_20", "high_20p")
+    qnl_hit_bins = ("lt6", "6_15", "15_30", "30p")
+    qnl_detail: Dict[int, Dict[str, Any]] = {
+        m: {
+            "pat": {p: {"races": 0, "bets": 0, "hits": 0, "ret": 0.0} for p in qnl_patterns},
+            "fair_bin": {b: {"bets": 0, "hits": 0, "ret": 0.0} for b in qnl_fair_bins},
+            "hit_bin": {b: {"hits": 0, "ret": 0.0} for b in qnl_hit_bins},
+            "ev12_hits": 0,
+            "ev12_ret": 0.0,
+        }
+        for m in (1, 2, 3)
+    }
 
     for d_idx, rc_date in enumerate(dates, start=1):
         is_eval_day = rc_date >= eval_start_str
@@ -1898,6 +1932,80 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                                     go_combo["q_div_hits"] += 1
                                     ms["q_ret"] += q_div
                                 break
+
+                        # [7] 복승 심층 비교 집계 (기존 GO 추천 조합은 전혀 변경하지 않고 병렬 비교)
+                        qd = qnl_detail[meet]
+                        race_div_obj = div_map.get(rc_no, {})
+                        val_gates = [int(g) for g in (st.get("valueGates") or [])]
+                        core_g_list = [int(g) for g in (st.get("coreGates") or [])]
+
+                        def _eval_qnl_set(pat_key: str, pair_list: List[Tuple[int, int]]) -> None:
+                            if not pair_list:
+                                return
+                            ps = qd["pat"][pat_key]
+                            ps["races"] += 1
+                            ps["bets"] += len(pair_list)
+                            for g1, g2 in pair_list:
+                                if g1 in top2_set and g2 in top2_set:
+                                    ps["hits"] += 1
+                                    d_val = _extract_quinella_dividend(race_div_obj, g1, g2)
+                                    if d_val > 0:
+                                        ps["ret"] += d_val
+                                    break
+
+                        # 패턴 A: 현재 추천 3~4조합
+                        cur_pairs: List[Tuple[int, int]] = []
+                        for cb in combos:
+                            pts = [int(z) for z in str(cb).split("-") if z.isdigit()]
+                            if len(pts) == 2:
+                                cur_pairs.append((pts[0], pts[1]))
+                        _eval_qnl_set("cur_rec", cur_pairs)
+
+                        # 패턴 B: 축1-가치2 (2조합만, 조커 제외)
+                        if core_g_list and val_gates:
+                            _eval_qnl_set("core_val2", [(core_g_list[0], vg) for vg in val_gates[:2]])
+
+                        # 패턴 C: 상위 3두 삼각박스 (Core1 + Core2/Value1 + Value2 -> 3조합)
+                        tri_pool: List[int] = []
+                        for g in core_g_list + val_gates:
+                            if g not in tri_pool:
+                                tri_pool.append(g)
+                            if len(tri_pool) == 3:
+                                break
+                        if len(tri_pool) == 3:
+                            _eval_qnl_set(
+                                "tri_box3",
+                                [(tri_pool[0], tri_pool[1]), (tri_pool[0], tri_pool[2]), (tri_pool[1], tri_pool[2])],
+                            )
+
+                        # 패턴 D: 순수 TASF 상위 3두 삼각박스 (3조합)
+                        active_bt = [ru for ru in runners_scored if not ru.get("scratched")]
+                        tasf_top3 = [int(x["gate"]) for x in sorted(active_bt, key=lambda x: x["tasf"], reverse=True)[:3]]
+                        if len(tasf_top3) == 3:
+                            _eval_qnl_set(
+                                "tasf_box3",
+                                [(tasf_top3[0], tasf_top3[1]), (tasf_top3[0], tasf_top3[2]), (tasf_top3[1], tasf_top3[2])],
+                            )
+
+                        # 사전 Harville 공정복승배당 구간별 검증 (누수 0%) + 적중 배당대 분포
+                        for cd in (st.get("comboDetails") or []):
+                            pts = [int(z) for z in str(cd.get("combo") or "").split("-") if z.isdigit()]
+                            if len(pts) != 2:
+                                continue
+                            fq_odds = float(cd.get("fairQnlOdds") or 10.0)
+                            fb_key = "low_lt8" if fq_odds < 8.0 else ("mid_8_20" if fq_odds < 20.0 else "high_20p")
+                            qd["fair_bin"][fb_key]["bets"] += 1
+                            if pts[0] in top2_set and pts[1] in top2_set:
+                                d_val = _extract_quinella_dividend(race_div_obj, pts[0], pts[1])
+                                qd["fair_bin"][fb_key]["hits"] += 1
+                                if d_val > 0:
+                                    qd["fair_bin"][fb_key]["ret"] += d_val
+                                    hb_key = "lt6" if d_val < 6.0 else ("6_15" if d_val < 15.0 else ("15_30" if d_val < 30.0 else "30p"))
+                                    qd["hit_bin"][hb_key]["hits"] += 1
+                                    qd["hit_bin"][hb_key]["ret"] += d_val
+                                    if d_val >= fq_odds * 1.2:
+                                        qd["ev12_hits"] += 1
+                                        qd["ev12_ret"] += d_val
                     else:
                         pass_races += 1
 
@@ -2208,6 +2316,43 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
             print(f"  {slabel}: 평가 경주 없음")
         else:
             print(f"  {slabel}: {rn:4d}R (GO {ss['go']:3d}R) | 축1착 {ss['core_win']/rn*100:5.1f}% (단승ROI {ss['core_ret']/rn*100:5.1f}%) | tasf1위 1착 {ss['tasf1_win']/rn*100:5.1f}% (단승ROI {ss['tasf1_ret']/rn*100:5.1f}%)")
+
+    print("")
+    print("[7] 복승(QNL) 심층 검증 리포트 (경마장별 패턴 비교 · 사전 Harville 배당구간 · 적중 배당대)")
+    pat_labels = [
+        ("cur_rec", "현재추천(3~4조합)"),
+        ("core_val2", "축1-가치2(2조합)"),
+        ("tri_box3", "상위3두 삼각박스(3조합)"),
+        ("tasf_box3", "TASF상위3두 박스(3조합)"),
+    ]
+    fair_labels = [
+        ("low_lt8", "공정<8배(저배당)"),
+        ("mid_8_20", "공정8~20배(중배당)"),
+        ("high_20p", "공정20배+(고배당)"),
+    ]
+    for m, mname in ((1, "서울"), (3, "부경"), (2, "제주")):
+        qd = qnl_detail[m]
+        if qd["pat"]["cur_rec"]["races"] == 0:
+            continue
+        print(f"  [{mname} GO 복승 패턴 비교]")
+        for pk, plbl in pat_labels:
+            ps = qd["pat"][pk]
+            b_cnt = ps["bets"] or 1
+            r_cnt = ps["races"] or 1
+            print(f"    - {plbl:20}: {ps['races']:3}R {ps['bets']:4}조합 | 적중 {ps['hits']:2}회 ({ps['hits']/r_cnt*100:4.1f}%) | ROI {ps['ret']/b_cnt*100:6.1f}%")
+        f_parts = []
+        for fk, flbl in fair_labels:
+            fb = qd["fair_bin"][fk]
+            if fb["bets"] > 0:
+                f_parts.append(f"{flbl} {fb['hits']}/{fb['bets']}조합(ROI {fb['ret']/fb['bets']*100:.1f}%)")
+        print(f"    * 사전 Harville 공정배당 구간(누수0%): {' | '.join(f_parts)}")
+        hb = qd["hit_bin"]
+        hb_str = " | ".join(
+            f"{lbl} {hb[k]['hits']}회(합 {hb[k]['ret']:.1f}배)"
+            for k, lbl in (("lt6", "<6배"), ("6_15", "6~15배"), ("15_30", "15~30배"), ("30p", "30배+"))
+        )
+        tot_hits = sum(hb[k]["hits"] for k in qnl_hit_bins) or 1
+        print(f"    * 실제 적중 배당대 분포: {hb_str} | +EV1.2배+ 적중 {qd['ev12_hits']}/{tot_hits}회(합 {qd['ev12_ret']:.1f}배)")
     print("======================================================================")
 
 
