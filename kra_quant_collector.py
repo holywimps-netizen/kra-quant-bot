@@ -439,12 +439,20 @@ def fetch_chulma_enrichment(
             continue
         equip = str(row.get("equipCrs") or row.get("hrTool") or "").strip()
         spn = str(row.get("spn") or "").strip()
+        note_blob = " ".join([
+            spn,
+            str(row.get("rcNote") or ""),
+            str(row.get("spclMemo") or ""),
+            str(row.get("partClr") or ""),
+            str(row.get("jkName") or ""),
+            str(row.get("hrName") or ""),
+        ])
         info = {
             "equip": equip,
             "equipAdded": "+" in equip,
             "equipRemoved": "-" in equip,
             "spn": spn,
-            "scratched": any(k in spn for k in ("취소", "제외")),
+            "scratched": any(k in note_blob for k in ("취소", "제외", "출전중지")),
             "wgtIndec": safe_float(row.get("wgtIndec")),
             "trainCount": safe_int(row.get("trngTcnt"), 0),
             "ptinCycl": safe_int(row.get("ptinCycl"), 0),
@@ -546,7 +554,9 @@ def fetch_recent_trials(
             if "불합격" in judge:
                 continue
             rc_time = parse_race_time(row.get("rcTime"))
-            dist = safe_int(row.get("rcDist"), 1000) or 1000
+            default_trial_dist = 800 if meet == 2 else 1000
+            raw_dist = safe_int(row.get("rcDist") or row.get("trDist") or row.get("dist"), 0)
+            dist = raw_dist if raw_dist >= 600 else default_trial_dist
             t_date = str(row.get("trDate") or row.get("rcDate") or "").strip()
             if not rc_time:
                 continue
@@ -1023,8 +1033,8 @@ def build_race_payload(
             tasf = _recency_weighted_tasf(valid_speeds)
             tasf_source = "race"
         elif trial and trial.get("speed") is not None:
-            # 신마·휴양마 주행심사 기록 반영 (실전 대비 보수적 -3.0점 할인)
-            tasf = round(max(65.0, min(98.0, trial["speed"] - 3.0)), 1)
+            # 신마·휴양마 주행심사 기록 반영 (실전 대비 보수적 -5.0점 할인 · 상한 86.0으로 신마 과대평가 방지)
+            tasf = round(max(55.0, min(86.0, trial["speed"] - 5.0)), 1)
             tasf_source = "trial"
         else:
             # 기록 없는 신마: 경주 중앙값 - 2.2 + 레이팅 편차 보정 (기존 75.0 붕괴 해결)
@@ -1149,7 +1159,10 @@ def build_race_payload(
             "equip": extra.get("equip", ""),
             "equipAdded": bool(extra.get("equipAdded")),
             "trainCount": train_cnt,
-            "scratched": bool(extra.get("scratched")),
+            "scratched": bool(extra.get("scratched")) or any(
+                k in " ".join([str(r.get("rcNote") or ""), str(r.get("spclMemo") or ""), str(r.get("jkName") or ""), str(r.get("hrName") or "")])
+                for k in ("취소", "제외")
+            ),
             "tasf": tasf,
             "tasfSource": tasf_source,
             "trialTime": trial.get("rcTime") if trial else None,
@@ -1615,7 +1628,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v3.4-UPSET] 누수 0% 워크포워드 시뮬레이션 시작")
+    print(f"[BACKTEST v3.5-UPSET] 누수 0% 워크포워드 시뮬레이션 시작")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
@@ -1654,7 +1667,11 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
     ]
     upset_day_records: Dict[str, List[Dict[str, Any]]] = {}
     feat_perf: Dict[str, Dict[str, Any]] = {
-        f: {"win": 0, "top3": 0, "top3_pool": 0, "ret": 0.0} for f, _ in feats
+        f: {"win": 0, "top2": 0, "top3": 0, "top3_pool": 0, "ret": 0.0} for f, _ in feats
+    }
+    season_stats: Dict[str, Dict[str, Any]] = {
+        s: {"races": 0, "go": 0, "core_win": 0, "core_ret": 0.0, "tasf1_win": 0, "tasf1_ret": 0.0}
+        for s in ("winter", "non_winter")
     }
 
     for d_idx, rc_date in enumerate(dates, start=1):
@@ -1896,8 +1913,21 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                         if t1 == win_gate:
                             feat_perf[fname]["win"] += 1
                             feat_perf[fname]["ret"] += win_odds_map.get(t1, 0.0)
+                        if t1 in top2_set:
+                            feat_perf[fname]["top2"] += 1
                         if t1 in top3_gates:
                             feat_perf[fname]["top3"] += 1
+                        if fname == "tasf":
+                            s_key = "winter" if rc_date[4:6] in ("12", "01", "02") else "non_winter"
+                            season_stats[s_key]["races"] += 1
+                            if mode == "GO":
+                                season_stats[s_key]["go"] += 1
+                            if core_gates and int(core_gates[0]) == win_gate:
+                                season_stats[s_key]["core_win"] += 1
+                                season_stats[s_key]["core_ret"] += win_odds_map.get(win_gate, 0.0)
+                            if t1 == win_gate:
+                                season_stats[s_key]["tasf1_win"] += 1
+                                season_stats[s_key]["tasf1_ret"] += win_odds_map.get(t1, 0.0)
                         for x in s_list[:3]:
                             if int(x["gate"]) in top3_gates:
                                 feat_perf[fname]["top3_pool"] += 1
@@ -1945,7 +1975,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
 
     print("")
     print("======================================================================")
-    print(f"[BACKTEST v3.4-UPSET 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
+    print(f"[BACKTEST v3.5-UPSET 최종 리포트] 총 {eval_races}경주 (GO {go_races}R / PASS {pass_races}R)")
     print("======================================================================")
     print("[1] 3계층 역할별 성적")
     print(f"  {'역할':8} | {'두수':5} | {'1착률':8} | {'2착내':8} | {'3착내':8} | {'단승회수율'}")
@@ -1975,10 +2005,10 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
 
     print("")
     print("[4] 개별 지표 단독 1위 예측력 비교 (전체 평가 경주)")
-    print(f"  {'지표':17} | {'1위 우승률':10} | {'1위 3착내':10} | {'상위3두 3착내':12} | {'1위 단승ROI'}")
+    print(f"  {'지표':17} | {'1위 우승률':10} | {'1위 2착내':10} | {'1위 3착내':10} | {'상위3두 3착내':12} | {'1위 단승ROI'}")
     for fname, _ in feats:
         fp = feat_perf[fname]
-        print(f"  {fname:17} | {fp['win']/eval_races*100:8.1f}%  | {fp['top3']/eval_races*100:8.1f}%  | {fp['top3_pool']/(eval_races*3)*100:10.1f}%  | {fp['ret']/eval_races*100:7.1f}%")
+        print(f"  {fname:17} | {fp['win']/eval_races*100:8.1f}%  | {fp['top2']/eval_races*100:8.1f}%  | {fp['top3']/eval_races*100:8.1f}%  | {fp['top3_pool']/(eval_races*3)*100:10.1f}%  | {fp['ret']/eval_races*100:7.1f}%")
 
     print("")
     print("[5] 하루 1~2경주 초고배당 이변 경보(UPSET) & 저격마 검증 (전 경마장 / 서울·제주)")
@@ -2058,6 +2088,16 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
 
     _summarize_upset("전 경마장", upset_all, normal_all)
     _summarize_upset("서울·제주만", [r for r in upset_all if r["meet"] in (1, 2)], [r for r in normal_all if r["meet"] in (1, 2)])
+
+    print("")
+    print("[6] 동절기(12~2월) vs 비동절기(3~11월) 구간 분리 검증")
+    for sk, slabel in (("winter", "동절기(12~2월)"), ("non_winter", "비동절기(3~11월)")):
+        ss = season_stats[sk]
+        rn = ss["races"]
+        if rn <= 0:
+            print(f"  {slabel}: 평가 경주 없음")
+        else:
+            print(f"  {slabel}: {rn:4d}R (GO {ss['go']:3d}R) | 축1착 {ss['core_win']/rn*100:5.1f}% (단승ROI {ss['core_ret']/rn*100:5.1f}%) | tasf1위 1착 {ss['tasf1_win']/rn*100:5.1f}% (단승ROI {ss['tasf1_ret']/rn*100:5.1f}%)")
     print("======================================================================")
 
 
