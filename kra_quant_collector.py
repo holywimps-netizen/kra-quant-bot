@@ -1055,6 +1055,8 @@ def build_race_payload(
         min_wg_hr = 220.0 if meet == 2 else 320.0
         wg_hr = safe_float(past[0].get("wg_hr"), default_wg_hr) if past else default_wg_hr
         wbr = round((wg_budam / max(wg_hr, min_wg_hr)) * 100.0, 1)
+        prev_wg_budam = safe_float(past[0].get("wg_budam")) if past else None
+        wt_diff = round(wg_budam - prev_wg_budam, 1) if (prev_wg_budam and 45.0 <= prev_wg_budam <= 65.0) else 0.0
 
         prev_dist = safe_int(past[0].get("dist"), dist) if past else dist
         dist_change = abs(dist - prev_dist) >= 200
@@ -1184,6 +1186,7 @@ def build_race_payload(
             "style": style,
             "rating": rating_val,
             "weight": wg_budam,
+            "wtDiff": wt_diff,
             "wgtIndec": extra.get("wgtIndec"),
             "jockey": cur_jockey,
             "prevJockey": prev_jockey,
@@ -1278,6 +1281,9 @@ def build_race_payload(
                 wt_term = +1.4
         else:
             wt_term = (54.0 - x["weight"]) * 0.25
+        # v3.6 직전 경주 대비 부중 급감량 보너스 / 급증량 페널티 (±2.0kg 이상부터 적용, 상한 ±2.0점)
+        raw_wt_diff = float(x.get("wtDiff") or 0.0)
+        wt_diff_term = max(-2.0, min(2.0, -raw_wt_diff * 0.45)) if abs(raw_wt_diff) >= 2.0 else 0.0
 
         # v3.2 382경주 실증 최적화: TASF(109.7%)·WBR(106.7%)·조교사(92.6%) 강화, 기수 인기쏠림(65.7%) 적정화
         people_term = (
@@ -1305,6 +1311,7 @@ def build_race_payload(
             + 0.45 * x["gpb"]
             + 0.08 * x["wis"]
             + wt_term
+            + wt_diff_term
             + wbr_term
             + people_term
             + equip_term
