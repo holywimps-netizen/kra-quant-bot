@@ -983,11 +983,11 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
         else:
             raw_seoul_combos = [f"{main_core}-{g}" for g in value_gates[:2]]
 
-        # 2) 서울 전용 사전 Harville 공정배당 적정 구간(6.5~22.0배) 필터 (저배당 쏠림·고배당 조커 함정 동시 차단)
+        # 2) 서울 전용 사전 Harville 공정배당 적정 구간(8.0~20.0배) 필터 (저배당 29%·20배+ 0% 함정 동시 차단)
         filtered_seoul: List[str] = []
         for cb in raw_seoul_combos:
             det = _build_combo_detail(cb)
-            if det and 6.5 <= det["fairQnlOdds"] <= 22.0:
+            if det and 8.0 <= det["fairQnlOdds"] <= 20.0:
                 filtered_seoul.append(cb)
         final_combos = filtered_seoul if filtered_seoul else raw_seoul_combos
 
@@ -996,7 +996,7 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
         core_in_tasf_top2 = bool(core_list and core_list[0]["gate"] in tasf_top2_gates)
         if mode == "GO":
             if not filtered_seoul:
-                mode, reason = "PASS", "서울 복승 적정 공정배당대(6.5~22배) 부재 — 관망"
+                mode, reason = "PASS", "서울 복승 적정 공정배당대(8~20배) 부재 — 관망"
             elif top_prob >= 36.0 and not fade_gate_list:
                 mode, reason = "PASS", "서울 인기 독주 저배당 경주(공정승률 36%+) — 관망"
             elif not fade_gate_list and (not core_in_tasf_top2 or core_top_prob < 18.0):
@@ -1004,9 +1004,21 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
             else:
                 mode = "GO"
                 if fade_gate_list:
-                    reason = f"서울 위험인기({','.join(map(str, fade_gate_list))}번) 포착 — 삼각박스 {len(final_combos)}조합"
+                    reason = f"서울 위험인기({','.join(map(str, fade_gate_list))}번) 포착 — 삼각박스 {len(final_combos)}조합(8~20배)"
                 else:
-                    reason = f"서울 {main_core}번 축 삼각박스 {len(final_combos)}조합(6.5~22배 중배당)"
+                    reason = f"서울 {main_core}번 축 삼각박스 {len(final_combos)}조합(8~20배 중배당)"
+
+    # [제주 전용 저배당 컷: meet == 2] 기존 제주 추천 조합 엔진 유지 + 공정 <8.0배 저배당 함정(22~32%)만 제거
+    elif meet == 2:
+        filtered_jeju: List[str] = []
+        for cb in final_combos:
+            det = _build_combo_detail(cb)
+            if det and det["fairQnlOdds"] >= 8.0:
+                filtered_jeju.append(cb)
+        if filtered_jeju:
+            final_combos = filtered_jeju
+        elif mode == "GO":
+            mode, reason = "PASS", "제주 저배당(<8배) 함정 경주 — 중·고배당 대기 관망"
 
     combo_details: List[Dict[str, Any]] = []
     for cb in final_combos:
