@@ -1030,7 +1030,14 @@ def build_race_payload(
         rating_val = safe_int(r.get("rating"), 0)
 
         if valid_speeds:
-            tasf = _recency_weighted_tasf(valid_speeds)
+            raw_tasf = _recency_weighted_tasf(valid_speeds)
+            # v3.6 소표본(1~2전) 과대평가 수축 보정 (경주 중앙값 방향으로 1전 35% / 2전 15% 수축)
+            if len(valid_speeds) == 1:
+                tasf = round(raw_tasf * 0.65 + race_median_tasf * 0.35, 1)
+            elif len(valid_speeds) == 2:
+                tasf = round(raw_tasf * 0.85 + race_median_tasf * 0.15, 1)
+            else:
+                tasf = raw_tasf
             tasf_source = "race"
         elif trial and trial.get("speed") is not None:
             # 신마·휴양마 주행심사 기록 반영 (실전 대비 보수적 -5.0점 할인 · 상한 86.0으로 신마 과대평가 방지)
@@ -1042,10 +1049,12 @@ def build_race_payload(
             tasf = round(max(68.0, min(94.0, race_median_tasf - 2.2 + rt_adj)), 1)
             tasf_source = "prior"
 
-        # 부담중량 & 마체중
+        # 부담중량 & 마체중 (v3.6 제주마 275kg 기본값 · 하한 220kg 적용으로 실제 체중대비 부중 변별력 복원)
         wg_budam = safe_float(r.get("wgBudam"), 54.0) or 54.0
-        wg_hr = safe_float(past[0].get("wg_hr"), 480.0) if past else 480.0
-        wbr = round((wg_budam / max(wg_hr, 320.0)) * 100.0, 1)
+        default_wg_hr = 275.0 if meet == 2 else 480.0
+        min_wg_hr = 220.0 if meet == 2 else 320.0
+        wg_hr = safe_float(past[0].get("wg_hr"), default_wg_hr) if past else default_wg_hr
+        wbr = round((wg_budam / max(wg_hr, min_wg_hr)) * 100.0, 1)
 
         prev_dist = safe_int(past[0].get("dist"), dist) if past else dist
         dist_change = abs(dist - prev_dist) >= 200
@@ -1065,19 +1074,25 @@ def build_race_payload(
         prev_jk_plc = prev_jk_st.get("placeRate", 19.0) if prev_jockey else jk_plc
         jockey_upgrade = round(jk_plc - prev_jk_plc, 1) if jockey_changed else 0.0
 
-        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — v3.1 거리별·함수율별 표준 G3F 보정
+        # ②③ 초반(S1F) / 막판(G3F) & 막판버팀(FSI) — v3.6 제주마 실측 구간기록 기준 보정
         s1f_vals = [safe_float(x.get("s1f")) for x in past if (safe_float(x.get("s1f")) or 0) > 5.0]
         g3f_vals = [safe_float(x.get("g3f")) for x in past if (safe_float(x.get("g3f")) or 0) > 20.0]
-        avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (14.6 if meet == 2 else 13.8)
-        avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (41.0 if meet == 2 else 38.5)
+        avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (17.6 if meet == 2 else 13.8)
+        avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (50.4 if meet == 2 else 38.5)
 
-        s1f_fast_cut = 14.3 if meet == 2 else 13.6
-        s1f_mid_cut = 14.9 if meet == 2 else 14.1
+        if meet == 2:
+            # 제주마(S1F 17.0~18.2초) 실측 기준 (과거 한라마 14초대 혼재 시 자동 분기)
+            if avg_s1f >= 15.8:
+                s1f_fast_cut, s1f_mid_cut = 17.4, 17.8
+            else:
+                s1f_fast_cut, s1f_mid_cut = 14.3, 14.9
+        else:
+            s1f_fast_cut, s1f_mid_cut = 13.6, 14.1
         style = "선행" if avg_s1f <= s1f_fast_cut else ("선입" if avg_s1f <= s1f_mid_cut else "추입")
 
         def _std_g3f_for_run(r_meet: int, r_dist: int, r_moist: int) -> float:
             if r_meet == 2:
-                anchors = [(800, 39.5), (900, 40.2), (1000, 41.0), (1110, 41.8), (1200, 42.3)]
+                anchors = [(800, 48.0), (900, 49.2), (1000, 50.4), (1110, 51.4), (1200, 52.2)]
             else:
                 anchors = [(1000, 36.8), (1200, 37.8), (1300, 38.2), (1400, 38.6), (1600, 39.2), (1700, 39.5), (1800, 39.8), (2000, 40.3)]
             d_val = r_dist if r_dist > 0 else dist
@@ -1241,7 +1256,9 @@ def build_race_payload(
             + (x["trainerPlaceRate"] - 19.0) * 0.16
             + max(-1.8, min(2.4, x["jockeyUpgrade"] * 0.16))
         )
-        wbr_term = max(-2.2, min(2.4, (11.2 - float(x.get("wbr") or 11.2)) * 1.4))
+        wbr_base = 20.0 if meet == 2 else 11.2
+        wbr_scale = 0.85 if meet == 2 else 1.4
+        wbr_term = max(-2.2, min(2.4, (wbr_base - float(x.get("wbr") or wbr_base)) * wbr_scale))
         equip_term = 1.0 if x["equipAdded"] else 0.0
         bfi_term = 1.2 if x["bfiLevel"] == "good" else (-1.8 if x["bfiLevel"] == "warn" else 0.0)
         rating_term = ((x["rating"] - race_avg_rating) * 0.06) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
@@ -1455,9 +1472,9 @@ def collect_results(
             "dist": dist,
             "ord": ord_num,
             "rc_time": rc_time,
-            "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
-            "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
-            "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
+            "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "jeS1fAccTime", "jjS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
+            "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "jeG3fAccTime", "jjG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+            "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fAccTime", "jeG1fAccTime", "jjG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
             "wg_budam": wg_budam,
             "wg_hr": wg_hr,
             "track_cond": track_str,
@@ -1949,8 +1966,8 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                         "dist": dist,
                         "ord": ord_num,
                         "rc_time": rc_time,
-                        "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
-                        "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+                        "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "jeS1fAccTime", "jjS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
+                        "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "jeG3fAccTime", "jjG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
                         "wg_budam": wg_budam,
                         "wg_hr": wg_hr,
                         "track_cond": track_str,
