@@ -1452,9 +1452,9 @@
               <div class="upset-strip">
                 <div class="upset-left">
                   <span class="upset-badge">🔥 초고배당 이변 경보 #${esc(st.upsetAlert.rank || 1)}</span>
-                  <span class="upset-snipers">🎯 저격 단승: ${(st.upsetAlert.sniperGates || []).map((g, i) => `${i + 1}순위 ${g}번`).join(" · ")}</span>
+                  <span class="upset-snipers">🎯 저격 단승: ${(st.upsetAlert.sniperGates || []).map((g, i) => `${i + 1}순위 ${g}번`).join(" · ")}${st.upsetAlert.sniperAll3 && st.upsetAlert.sniperAll3[2] ? ` <small style="opacity:.85">(3순위 ${esc(st.upsetAlert.sniperAll3[2])}번 · 12배+ 시 5:3:2)</small>` : ""}</span>
                 </div>
-                <span class="upset-tip">소액 단승(1~2구멍) 전용 · GO 예산과 분리</span>
+                <span class="upset-tip">단승 전용(7:3 기본 · 12배+ 5:3:2) · 복승 금지</span>
               </div>
             ` : ""}
           `;
@@ -1526,7 +1526,7 @@
               <div class="m-detail-row"><span>⑦ 컨디션주기 <small style="color:var(--text-muted)">상승/주의</small></span><strong>${esc(r.bfi)}</strong></div>
               <div class="m-detail-row"><span>⑧ 조교강도 <small style="color:var(--text-muted)">+강화</small></span><strong class="${signCls(r.wis)}">${esc(fmtSigned(r.wis, "%"))}</strong></div>
               <div class="m-detail-row"><span>구간·거리적성</span><strong>${esc(r.s1f)} / ${esc(r.g3f)}초</strong></div>
-              <div class="m-detail-row"><span>기본정보</span><strong>R${esc(r.rating)} · ${esc(r.weight)}kg · ${esc(r.trainer)}</strong></div>
+              <div class="m-detail-row"><span>기본정보</span><strong>R${esc(r.rating)} · ${esc(r.weight)}kg · 기수 ${esc(r.jockey)}${r.jockeyPlaceRate != null ? `(${esc(r.jockeyPlaceRate)}%)` : ""}${r.jockeyChanged && r.jockeyUpgrade ? ` ${r.jockeyUpgrade > 0 ? `+${esc(r.jockeyUpgrade)}` : esc(r.jockeyUpgrade)}%p` : ""} · 조교사 ${esc(r.trainer)}${r.trainerPlaceRate != null ? `(${esc(r.trainerPlaceRate)}%)` : ""}</strong></div>
             </div>
             <button class="btn-close-wide" data-toggle-gate="${esc(r.gate)}" type="button">▲ ${esc(r.gate)}번 ${esc(r.name)} 상세 지표 닫기</button>
           </div>
@@ -1597,9 +1597,9 @@
             <div class="mini-metric-desc">${r.distChange ? "거리 변경 도전" : "동일·유사 거리"}</div>
           </div>
           <div class="mini-metric-card">
-            <div class="mini-metric-top"><span>기본정보</span><span>레이팅·소속</span></div>
+            <div class="mini-metric-top"><span>기본정보</span><span>레이팅·연대율</span></div>
             <div class="mini-metric-val">R${esc(r.rating)} · ${esc(r.weight)}kg</div>
-            <div class="mini-metric-desc">기수 ${esc(r.jockey)} · ${esc(r.trainer)}</div>
+            <div class="mini-metric-desc">기수 ${esc(r.jockey)}${r.jockeyPlaceRate != null ? ` (${esc(r.jockeyPlaceRate)}%)` : ""}${r.jockeyChanged && r.jockeyUpgrade ? ` <span class="${signCls(r.jockeyUpgrade)}">${r.jockeyUpgrade > 0 ? `+${esc(r.jockeyUpgrade)}` : esc(r.jockeyUpgrade)}%p</span>` : ""} · 조교사 ${esc(r.trainer)}${r.trainerPlaceRate != null ? ` (${esc(r.trainerPlaceRate)}%)` : ""}</div>
           </div>
         </div>
         <button class="btn-close-wide" data-toggle-gate="${esc(r.gate)}" type="button">▲ ${esc(r.gate)}번 ${esc(r.name)} 상세 지표 닫기</button>
