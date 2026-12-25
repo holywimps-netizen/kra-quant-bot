@@ -64,9 +64,9 @@ PAR_TIMES: Dict[int, Dict[int, float]] = {
         1000: 60.6, 1200: 73.4, 1300: 80.0, 1400: 86.6,
         1600: 100.4, 1700: 108.8, 1800: 115.6, 1900: 122.6, 2000: 129.5, 2200: 143.8,
     },
-    2: {  # 제주
-        400: 30.5, 800: 63.5, 900: 71.8, 1000: 79.8,
-        1110: 89.0, 1200: 96.5, 1400: 114.0, 1610: 132.5, 1700: 140.5, 1800: 149.5,
+    2: {  # 제주 (v3.6 2026 제주마 실측 기준 현실화: 900m→1000m/1110m 왜곡 해소)
+        400: 31.5, 800: 64.5, 900: 72.5, 1000: 84.0,
+        1110: 93.5, 1200: 102.0, 1400: 120.5, 1610: 139.5, 1700: 148.0, 1800: 157.5,
     },
 }
 
@@ -1135,15 +1135,72 @@ def build_race_payload(
             moist_adj = max(-0.6, min(0.3, (6.0 - float(r_moist)) * 0.04))
             return base + moist_adj
 
+        def _normalize_g1f(px: Dict[str, Any], fallback_meet: int) -> Optional[float]:
+            raw_g1 = safe_float(px.get("g1f"))
+            if not raw_g1 or raw_g1 <= 5.0:
+                return None
+            p_meet = safe_int(px.get("meet"), fallback_meet) or fallback_meet
+            p_rc_time = safe_float(px.get("rc_time"))
+            if p_meet != 2:
+                if 11.5 <= raw_g1 <= 16.8:
+                    return round(raw_g1, 1)
+                if p_rc_time and p_rc_time > 45.0:
+                    cand = p_rc_time - raw_g1
+                    if 11.5 <= cand <= 16.8:
+                        return round(cand, 1)
+                return None
+            else:
+                if 15.5 <= raw_g1 <= 22.0:
+                    return round(raw_g1, 1)
+                if p_rc_time and p_rc_time > 50.0:
+                    cand = p_rc_time - raw_g1
+                    if 15.5 <= cand <= 22.0:
+                        return round(cand, 1)
+                return None
+
+        def _std_g1f_for_run(r_meet: int, r_dist: int, r_moist: int) -> float:
+            if r_meet == 2:
+                anchors = [(800, 16.5), (900, 16.9), (1000, 17.3), (1110, 17.6), (1200, 17.9), (1400, 18.4)]
+            else:
+                anchors = [(1000, 12.8), (1200, 13.2), (1300, 13.5), (1400, 13.7), (1600, 13.9), (1700, 14.0), (1800, 14.1), (2000, 14.3)]
+            d_val = r_dist if r_dist > 0 else dist
+            if d_val <= anchors[0][0]:
+                base = anchors[0][1]
+            elif d_val >= anchors[-1][0]:
+                base = anchors[-1][1]
+            else:
+                base = anchors[-1][1]
+                for idx_a in range(len(anchors) - 1):
+                    d0, t0 = anchors[idx_a]
+                    d1, t1 = anchors[idx_a + 1]
+                    if d0 <= d_val <= d1:
+                        base = t0 + (t1 - t0) * ((d_val - d0) / max(d1 - d0, 1))
+                        break
+            moist_adj = max(-0.2, min(0.1, (6.0 - float(r_moist)) * 0.015))
+            return base + moist_adj
+
         run_fsi_ratios: List[float] = []
         for px in past:
             g3 = _normalize_g3f(px, meet)
+            g1 = _normalize_g1f(px, meet)
+            p_dist = safe_int(px.get("dist"), dist)
+            p_meet = safe_int(px.get("meet"), meet) or meet
+            p_moist = parse_moisture_from_track(px.get("track_cond"))
+            g3_ratio = None
+            g1_ratio = None
             if g3 and g3 > 20.0:
-                p_dist = safe_int(px.get("dist"), dist)
-                p_meet = safe_int(px.get("meet"), meet) or meet
-                p_moist = parse_moisture_from_track(px.get("track_cond"))
                 std_g3 = _std_g3f_for_run(p_meet, p_dist, p_moist)
-                run_fsi_ratios.append((std_g3 / max(g3, 31.0)) * 100.0)
+                g3_ratio = (std_g3 / max(g3, 31.0)) * 100.0
+            if g1 and g1 > 10.0:
+                std_g1 = _std_g1f_for_run(p_meet, p_dist, p_moist)
+                g1_ratio = (std_g1 / max(g1, 11.0)) * 100.0
+            if g3_ratio is not None and g1_ratio is not None:
+                # v3.6 막판버팀(FSI): 결승선 600m(G-3F) 50% + 결승선 200m(G-1F) 50% 합산
+                run_fsi_ratios.append(0.5 * g3_ratio + 0.5 * g1_ratio)
+            elif g3_ratio is not None:
+                run_fsi_ratios.append(g3_ratio)
+            elif g1_ratio is not None:
+                run_fsi_ratios.append(g1_ratio)
 
         pace_hold_bonus = max(-1.0, min(1.5, (s1f_mid_cut - avg_s1f) * 0.9))
         if run_fsi_ratios:
@@ -1458,7 +1515,7 @@ def _calc_bfi(
             bfi, bfi_level = "상승피크", "good"
         elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) >= 1.0:
             bfi, bfi_level = "상승세", "good"
-        elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) <= -3.0:
+        elif len(valid_speeds) >= 2 and (valid_speeds[0] - valid_speeds[1]) <= -3.0 and safe_int(past[0].get("ord"), 9) != 1:
             bfi, bfi_level = "피로누적", "warn"
         elif days_since <= 18:
             bfi, bfi_level = "과열주의", "warn"
