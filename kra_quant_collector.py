@@ -284,12 +284,27 @@ def _http_get_kra(
 
     if _USE_WORKER_PROXY:
         proxy_endpoint = f"{worker_url.rstrip('/')}/api/admin/kra-proxy"
-        resp = requests.post(
-            proxy_endpoint,
-            headers={"X-Admin-Key": admin_key, "Content-Type": "application/json"},
-            json={"url": url, "params": params},
-            timeout=25,
-        )
+        last_proxy_err = None
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    proxy_endpoint,
+                    headers={"X-Admin-Key": admin_key, "Content-Type": "application/json"},
+                    json={"url": url, "params": params},
+                    timeout=45,
+                )
+                if resp.status_code in (502, 503, 504, 522, 524) and attempt == 0:
+                    print(f"[WARN] 프록시 일시 오류 HTTP {resp.status_code} -> 2초 후 재시도 ({url})")
+                    time.sleep(2.0)
+                    continue
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+                last_proxy_err = exc
+                if attempt == 0:
+                    print(f"[WARN] 프록시 타임아웃/연결 지연 (1/2) -> 2초 후 재시도 ({url}): {exc}")
+                    time.sleep(2.0)
+                else:
+                    raise last_proxy_err
 
     if resp.status_code != 200:
         preview = (resp.text or "")[:250].replace("\n", " ")
@@ -1292,13 +1307,10 @@ def build_race_payload(
             fsi = round(98.5 + pace_hold_bonus * 0.5, 1)
         fsi = max(88.0, min(108.0, fsi))
 
-        # ④ 직전편성(SOS)
+        # ④ 직전편성(SOS): 경주 등급·평균 스피드 상대 기준선으로 2차 패스에서 산출 (v4.1)
         sos = 0.0
-        if past and valid_speeds:
-            last_ord = safe_int(past[0].get("ord"), 5)
-            last_spd = valid_speeds[0]
-            expected_spd = 93.0 - (min(last_ord, 10) - 1) * 1.6
-            sos = round(max(-6.0, min(6.5, (last_spd - expected_spd) * 0.45)), 1)
+        _sos_last_ord = safe_int(past[0].get("ord"), 5) if (past and valid_speeds) else None
+        _sos_last_spd = valid_speeds[0] if (past and valid_speeds) else None
 
         # ⑤ 게이트·주로(GPB): 경마장(서울/부경) + 실제 함수율 반영
         gpb = _calc_gpb(meet, dist, gate_num, style, track_moisture)
@@ -1349,6 +1361,8 @@ def build_race_payload(
             "pai": 0.0,
             "fsi": fsi,
             "sos": sos,
+            "_sos_last_ord": _sos_last_ord,
+            "_sos_last_spd": _sos_last_spd,
             "gpb": gpb,
             "wbr": wbr,
             "wgHr": wg_hr,
@@ -1364,8 +1378,20 @@ def build_race_payload(
         }
         scored.append(runner_obj)
 
-    # 전개 유불리(PAI) & 개별 6축 변수 판정
+    # ④ 직전편성(SOS) 경주 상대 기준선 보정 (v4.1: 고정 93.0 허점 제거 -> 해당 경주 실전 평균 TASF + 4.5 기준)
     active_scored = [x for x in scored if not x.get("scratched")]
+    real_tasfs = [x["tasf"] for x in active_scored if x.get("tasfSource") == "race" and x.get("tasf")]
+    all_tasfs = [x["tasf"] for x in active_scored if x.get("tasf")]
+    race_avg_tasf = (sum(real_tasfs) / len(real_tasfs)) if real_tasfs else ((sum(all_tasfs) / len(all_tasfs)) if all_tasfs else 85.0)
+    race_top_base = race_avg_tasf + 4.5
+    for x in scored:
+        lo = x.pop("_sos_last_ord", None)
+        ls = x.pop("_sos_last_spd", None)
+        if not x.get("scratched") and lo is not None and ls is not None:
+            expected_spd = race_top_base - (min(lo, 10) - 1) * 1.4
+            x["sos"] = round(max(-6.0, min(6.5, (ls - expected_spd) * 0.45)), 1)
+
+    # 전개 유불리(PAI) & 개별 6축 변수 판정
     front_count = sum(1 for x in active_scored if x["style"] == "선행")
     for x in scored:
         if x.get("scratched"):
@@ -1880,6 +1906,22 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         }
         for m in (1, 2, 3)
     }
+    # [8] 보정스피드(TASF) 1~4위 순위별 입상률(1/2/3/4착) 및 4위-5위 단층 격차 시뮬레이션
+    tasf_rank_stats: Dict[int, Dict[str, Any]] = {
+        m: {
+            "races": 0,
+            "ranks": {rk: {"win": 0, "top2": 0, "top3": 0, "top4": 0, "win_ret": 0.0} for rk in (1, 2, 3, 4)},
+            "box4_qnl_hits": 0,
+            "box4_qnl_ret": 0.0,
+            "box4_trio_hits": 0,
+            "box4_top3_ge2": 0,
+            "gap_bins": {
+                gb: {"races": 0, "qnl_hits": 0, "qnl_ret": 0.0, "trio_hits": 0}
+                for gb in ("lt3", "3_5", "ge5")
+            },
+        }
+        for m in (0, 1, 2, 3)  # 0=전체, 1=서울, 2=제주, 3=부경
+    }
 
     for d_idx, rc_date in enumerate(dates, start=1):
         is_eval_day = rc_date >= eval_start_str
@@ -2183,6 +2225,48 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                             "div_entry": div_map.get(rc_no, {}),
                         })
 
+                    # [8] 보정스피드(TASF) 1~4위 순위별 입상률 & 4위-5위 단층 격차 집계 (실전 기록 4두+ 경주 대상)
+                    real_spd_cnt = sum(1 for x in runners_scored if x.get("tasfSource") == "race")
+                    if len(runners_scored) >= 5 and real_spd_cnt >= 4:
+                        t_sorted = sorted(runners_scored, key=lambda x: (float(x.get("tasf") or 0.0), float(x.get("fairWinPct") or 0.0)), reverse=True)
+                        top4_actual = {g for _, g, _, _ in valid_res[:4]}
+                        top4_tasf_gates = [int(x["gate"]) for x in t_sorted[:4]]
+                        top4_tasf_set = set(top4_tasf_gates)
+                        gap45 = float(t_sorted[3].get("tasf") or 0.0) - float(t_sorted[4].get("tasf") or 0.0)
+                        gb_key = "ge5" if gap45 >= 5.0 else ("3_5" if gap45 >= 3.0 else "lt3")
+                        qnl_hit_box4 = (len(top2_set) == 2 and top2_set.issubset(top4_tasf_set))
+                        trio_hit_box4 = (len(top3_gates) == 3 and set(top3_gates).issubset(top4_tasf_set))
+                        top3_in_box4_cnt = sum(1 for g in top3_gates if g in top4_tasf_set)
+                        q_div_val = float(div_map.get(rc_no, {}).get("qnl", 0.0) or 0.0)
+                        for m_key in (0, meet):
+                            ts = tasf_rank_stats[m_key]
+                            ts["races"] += 1
+                            for rk_idx, g_rk in enumerate(top4_tasf_gates, start=1):
+                                rd = ts["ranks"][rk_idx]
+                                if g_rk == win_gate:
+                                    rd["win"] += 1
+                                    rd["win_ret"] += win_odds_map.get(g_rk, 0.0)
+                                if g_rk in top2_set:
+                                    rd["top2"] += 1
+                                if g_rk in top3_gates:
+                                    rd["top3"] += 1
+                                if g_rk in top4_actual:
+                                    rd["top4"] += 1
+                            if qnl_hit_box4:
+                                ts["box4_qnl_hits"] += 1
+                                ts["box4_qnl_ret"] += q_div_val
+                            if trio_hit_box4:
+                                ts["box4_trio_hits"] += 1
+                            if top3_in_box4_cnt >= 2:
+                                ts["box4_top3_ge2"] += 1
+                            gb = ts["gap_bins"][gb_key]
+                            gb["races"] += 1
+                            if qnl_hit_box4:
+                                gb["qnl_hits"] += 1
+                                gb["qnl_ret"] += q_div_val
+                            if trio_hit_box4:
+                                gb["trio_hits"] += 1
+
                     # 단독 지표 예측력 집계
                     for fname, rev in feats:
                         s_list = sorted(
@@ -2416,6 +2500,33 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         )
         tot_hits = sum(hb[k]["hits"] for k in qnl_hit_bins) or 1
         print(f"    * 실제 적중 배당대 분포: {hb_str} | +EV1.2배+ 적중 {qd['ev12_hits']}/{tot_hits}회(합 {qd['ev12_ret']:.1f}배)")
+
+    print("")
+    print("[8] 보정스피드(TASF) 1~4위 순위별 입상률(1/2/3/4착) & 4위-5위 단층 격차 시뮬레이션 (실전기록 4두+ 경주)")
+    for m_key, m_lbl in ((0, "전체"), (1, "서울"), (3, "부경"), (2, "제주")):
+        ts = tasf_rank_stats[m_key]
+        rn = ts["races"]
+        if rn <= 0:
+            continue
+        print(f"  [{m_lbl} · {rn}R]")
+        for rk in (1, 2, 3, 4):
+            rd = ts["ranks"][rk]
+            print(
+                f"    - TASF {rk}위: 1착 {rd['win']/rn*100:5.1f}% (단승ROI {rd['win_ret']/rn*100:5.1f}%) | "
+                f"2착내(복승권) {rd['top2']/rn*100:5.1f}% | 3착내(연승권) {rd['top3']/rn*100:5.1f}% | 4착내 {rd['top4']/rn*100:5.1f}%"
+            )
+        box4_roi = (ts["box4_qnl_ret"] / (rn * 6) * 100.0) if rn else 0.0
+        print(
+            f"    * 상위4두 복승박스(6조합): 적중 {ts['box4_qnl_hits']}/{rn}R ({ts['box4_qnl_hits']/rn*100:4.1f}%, ROI {box4_roi:5.1f}%) | "
+            f"1~3착 전원포함 {ts['box4_trio_hits']/rn*100:4.1f}% | 3착내 2두+ {ts['box4_top3_ge2']/rn*100:4.1f}%"
+        )
+        g_parts = []
+        for gk, glbl in (("lt3", "격차<3점"), ("3_5", "격차3~5점"), ("ge5", "격차5점+")):
+            gb = ts["gap_bins"][gk]
+            if gb["races"] > 0:
+                groi = gb["qnl_ret"] / (gb["races"] * 6) * 100.0
+                g_parts.append(f"{glbl}({gb['races']}R): 복승박스 {gb['qnl_hits']/gb['races']*100:.1f}%(ROI {groi:.1f}%)/삼복독식 {gb['trio_hits']/gb['races']*100:.1f}%")
+        print(f"    * 4위-5위 단층 격차별: {' | '.join(g_parts)}")
     print("======================================================================")
 
 
