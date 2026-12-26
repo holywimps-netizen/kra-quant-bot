@@ -438,6 +438,37 @@
       margin-left: 4px;
       vertical-align: middle;
     }
+    .metric-rk {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 17px;
+      height: 16px;
+      padding: 0 4px;
+      margin-left: 3px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      line-height: 1;
+      vertical-align: middle;
+      background: #f1f5f9;
+      color: #64748b;
+    }
+    .metric-rk.rk-1 {
+      background: #0f766e;
+      color: #ffffff;
+    }
+    .metric-rk.rk-top {
+      background: #dcfce7;
+      color: #15803d;
+    }
+    .m-box-val .metric-rk {
+      min-width: 15px;
+      height: 14px;
+      padding: 0 3px;
+      font-size: 9px;
+      margin-left: 2px;
+    }
     .risk-pill {
       display: inline-block;
       font-size: 11px;
@@ -1613,6 +1644,45 @@
       `;
     }
 
+    function computeMetricRanks(rawRunners) {
+      const specs = [
+        { key: "fairWinPct", asc: false },
+        { key: "tasf", asc: false },
+        { key: "pai", asc: false },
+        { key: "fsi", asc: false },
+        { key: "sos", asc: false },
+        { key: "gpb", asc: false },
+        { key: "wbr", asc: true },
+        { key: "wis", asc: false },
+      ];
+      const active = rawRunners.filter((r) => !r.scratched);
+      const out = {};
+      for (const { key, asc } of specs) {
+        const vals = active
+          .map((r) => ({ gate: r.gate, v: Number(r[key]) }))
+          .filter((x) => Number.isFinite(x.v));
+        vals.sort((a, b) => (asc ? a.v - b.v : b.v - a.v));
+        const map = {};
+        let prevV = null;
+        let curRank = 0;
+        vals.forEach((item, idx) => {
+          if (prevV === null || Math.abs(item.v - prevV) > 1e-6) {
+            curRank = idx + 1;
+            prevV = item.v;
+          }
+          map[item.gate] = curRank;
+        });
+        out[key] = map;
+      }
+      return out;
+    }
+
+    function renderMetricRank(rk) {
+      if (!rk) return "";
+      const cls = rk === 1 ? "metric-rk rk-1" : rk <= 3 ? "metric-rk rk-top" : "metric-rk";
+      return `<span class="${cls}" title="경주 내 ${rk}위">${rk}</span>`;
+    }
+
     function renderRunnersAndDiag(race) {
       const pcWrap = document.getElementById("pcTableWrap");
       const mList = document.getElementById("mobileList");
@@ -1628,6 +1698,7 @@
       const data = race.data || {};
       const rawRunners = Array.isArray(data.runners) ? data.runners : [];
       const rankMap = getRankMap(rawRunners);
+      const metricRanks = computeMetricRanks(rawRunners);
       const maxTasf = Math.max(...rawRunners.map((r) => Number(r.tasf || 0)), 0);
 
       let runners = sortRunners(rawRunners);
@@ -1674,7 +1745,7 @@
                   <div>
                     <span class="${rank ? "num-green" : "num-dark"}">${esc(r.fairWinPct)}%</span>
                     <span class="odds-sub">(${esc(r.fairOdds)})</span>
-                    ${rank ? `<span class="rank-pill">${rank}</span>` : ""}
+                    ${rank ? `<span class="rank-pill">${rank}</span>` : renderMetricRank(metricRanks.fairWinPct[r.gate])}
                   </div>
                   ${
                     normVolLevel(risk.level) === "warning"
@@ -1684,14 +1755,14 @@
                       : ""
                   }
                 </td>
-                <td class="${isTopTasf ? "num-top" : "num-dark"}">${esc(r.tasf)}</td>
-                <td class="${signCls(r.pai)}">${esc(fmtSigned(r.pai))}</td>
-                <td class="${fsiCls}">${esc(r.fsi)}%</td>
-                <td class="${signCls(r.sos)}">${esc(fmtSigned(r.sos))}</td>
-                <td class="${signCls(r.gpb)}">${esc(fmtSigned(r.gpb, "%"))}</td>
-                <td class="num-dark">${esc(r.wbr)}%</td>
+                <td class="${isTopTasf ? "num-top" : "num-dark"}">${esc(r.tasf)}${renderMetricRank(metricRanks.tasf[r.gate])}</td>
+                <td class="${signCls(r.pai)}">${esc(fmtSigned(r.pai))}${renderMetricRank(metricRanks.pai[r.gate])}</td>
+                <td class="${fsiCls}">${esc(r.fsi)}%${renderMetricRank(metricRanks.fsi[r.gate])}</td>
+                <td class="${signCls(r.sos)}">${esc(fmtSigned(r.sos))}${renderMetricRank(metricRanks.sos[r.gate])}</td>
+                <td class="${signCls(r.gpb)}">${esc(fmtSigned(r.gpb, "%"))}${renderMetricRank(metricRanks.gpb[r.gate])}</td>
+                <td class="num-dark">${esc(r.wbr)}%${renderMetricRank(metricRanks.wbr[r.gate])}</td>
                 <td><span class="cond-pill ${condCls(r.bfiLevel, r.bfi)}">${esc(r.bfi || "-")}</span></td>
-                <td class="${signCls(r.wis)}">${esc(fmtSigned(r.wis, "%"))}</td>
+                <td class="${signCls(r.wis)}">${esc(fmtSigned(r.wis, "%"))}${renderMetricRank(metricRanks.wis[r.gate])}</td>
                 <td>
                   <button class="btn-detail ${isOpen ? "open" : ""}" data-toggle-gate="${esc(r.gate)}" type="button">${isOpen ? "닫기 ▲" : "상세 ▼"}</button>
                 </td>
@@ -1773,14 +1844,14 @@
                   </div>
                 </div>
                 <div class="m-grid-8">
-                  <div class="m-box ${Number(r.tasf) === maxTasf ? "good" : ""}"><div class="m-box-lbl">보정스피드↑</div><div class="m-box-val">${esc(r.tasf)}</div></div>
-                  <div class="m-box ${paiBox}"><div class="m-box-lbl">전개유불리+</div><div class="m-box-val ${signCls(r.pai)}">${esc(fmtSigned(r.pai))}</div></div>
-                  <div class="m-box ${fsiCls}"><div class="m-box-lbl">막판버팀↑</div><div class="m-box-val">${esc(r.fsi)}%</div></div>
-                  <div class="m-box ${sosBox}"><div class="m-box-lbl">직전편성+</div><div class="m-box-val ${signCls(r.sos)}">${esc(fmtSigned(r.sos))}</div></div>
-                  <div class="m-box ${gpbBox}"><div class="m-box-lbl">게이트·주로+</div><div class="m-box-val ${signCls(r.gpb)}">${esc(fmtSigned(r.gpb, "%"))}</div></div>
-                  <div class="m-box"><div class="m-box-lbl">체중부담↓</div><div class="m-box-val">${esc(r.wbr)}%</div></div>
+                  <div class="m-box ${Number(r.tasf) === maxTasf ? "good" : ""}"><div class="m-box-lbl">보정스피드↑</div><div class="m-box-val">${esc(r.tasf)}${renderMetricRank(metricRanks.tasf[r.gate])}</div></div>
+                  <div class="m-box ${paiBox}"><div class="m-box-lbl">전개유불리+</div><div class="m-box-val ${signCls(r.pai)}">${esc(fmtSigned(r.pai))}${renderMetricRank(metricRanks.pai[r.gate])}</div></div>
+                  <div class="m-box ${fsiCls}"><div class="m-box-lbl">막판버팀↑</div><div class="m-box-val">${esc(r.fsi)}%${renderMetricRank(metricRanks.fsi[r.gate])}</div></div>
+                  <div class="m-box ${sosBox}"><div class="m-box-lbl">직전편성+</div><div class="m-box-val ${signCls(r.sos)}">${esc(fmtSigned(r.sos))}${renderMetricRank(metricRanks.sos[r.gate])}</div></div>
+                  <div class="m-box ${gpbBox}"><div class="m-box-lbl">게이트·주로+</div><div class="m-box-val ${signCls(r.gpb)}">${esc(fmtSigned(r.gpb, "%"))}${renderMetricRank(metricRanks.gpb[r.gate])}</div></div>
+                  <div class="m-box"><div class="m-box-lbl">체중부담↓</div><div class="m-box-val">${esc(r.wbr)}%${renderMetricRank(metricRanks.wbr[r.gate])}</div></div>
                   <div class="m-box ${condBox}"><div class="m-box-lbl">컨디션주기</div><div class="m-box-val" style="font-size:12px;">${esc(r.bfi)}</div></div>
-                  <div class="m-box ${wisBox}"><div class="m-box-lbl">조교강도+</div><div class="m-box-val ${signCls(r.wis)}">${esc(fmtSigned(r.wis, "%"))}</div></div>
+                  <div class="m-box ${wisBox}"><div class="m-box-lbl">조교강도+</div><div class="m-box-val ${signCls(r.wis)}">${esc(fmtSigned(r.wis, "%"))}${renderMetricRank(metricRanks.wis[r.gate])}</div></div>
                 </div>
                 ${isOpen ? renderRunnerDetailContent(race, r, true) : ""}
               </div>
