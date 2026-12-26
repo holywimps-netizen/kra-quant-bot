@@ -1378,7 +1378,9 @@ def build_race_payload(
         }
         scored.append(runner_obj)
 
-    # ④ 직전편성(SOS) 경주 상대 기준선 보정 (v4.1: 고정 93.0 허점 제거 -> 해당 경주 실전 평균 TASF + 4.5 기준)
+    # ④ 직전편성(SOS) 경마장 분리 기준선 (v4.1-final: 1,043R 실증 기반)
+    # - 서울(1)·부경(3): 경주 상대 기준선(평균 TASF + 4.5) -> 부경 143.2%(축1-가치2 192.1%), 서울 72.8%
+    # - 제주(2): 기존 절대 기준선(93.0) 유지 -> 제주 120~125% 고배당 엔진 보존
     active_scored = [x for x in scored if not x.get("scratched")]
     real_tasfs = [x["tasf"] for x in active_scored if x.get("tasfSource") == "race" and x.get("tasf")]
     all_tasfs = [x["tasf"] for x in active_scored if x.get("tasf")]
@@ -1388,7 +1390,10 @@ def build_race_payload(
         lo = x.pop("_sos_last_ord", None)
         ls = x.pop("_sos_last_spd", None)
         if not x.get("scratched") and lo is not None and ls is not None:
-            expected_spd = race_top_base - (min(lo, 10) - 1) * 1.4
+            if meet == 2:
+                expected_spd = 93.0 - (min(lo, 10) - 1) * 1.6
+            else:
+                expected_spd = race_top_base - (min(lo, 10) - 1) * 1.4
             x["sos"] = round(max(-6.0, min(6.5, (ls - expected_spd) * 0.45)), 1)
 
     # 전개 유불리(PAI) & 개별 6축 변수 판정
@@ -2237,7 +2242,8 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                         qnl_hit_box4 = (len(top2_set) == 2 and top2_set.issubset(top4_tasf_set))
                         trio_hit_box4 = (len(top3_gates) == 3 and set(top3_gates).issubset(top4_tasf_set))
                         top3_in_box4_cnt = sum(1 for g in top3_gates if g in top4_tasf_set)
-                        q_div_val = float(div_map.get(rc_no, {}).get("qnl", 0.0) or 0.0)
+                        t2_list = sorted(top2_set)
+                        q_div_val = float(_extract_quinella_dividend(div_map.get(rc_no, {}), t2_list[0], t2_list[1]) or 0.0) if len(t2_list) == 2 else 0.0
                         for m_key in (0, meet):
                             ts = tasf_rank_stats[m_key]
                             ts["races"] += 1
