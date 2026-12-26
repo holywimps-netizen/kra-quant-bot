@@ -713,12 +713,12 @@ def get_target_dates(mode: str, explicit_date: Optional[str]) -> List[str]:
 # 6축 변수 진단 & 3계층 역할 자동 판별 엔진
 # ============================================================================
 
-def eval_horse_6axes(runner: Dict[str, Any], dist: int) -> Dict[str, Any]:
-    """개별 마필 6축 변수 판정 (2축=주의, 3축 이상=경고)."""
+def eval_horse_6axes(runner: Dict[str, Any], dist: int, meet: int = 1) -> Dict[str, Any]:
+    """개별 마필 6축 변수 판정 (2축=주의, 3축 이상=경고). 제주(meet=2)는 화면 표시는 유지하되 복승 120%+ 엔진 보존을 위해 PAI/FSI 경고 제외."""
     reasons: List[str] = []
-    if runner["pai"] <= -4.0:
+    if meet != 2 and runner["pai"] <= -4.0:
         reasons.append(f"전개·경합 손실 ({runner['pai']:+.1f})")
-    if runner["fsi"] < 97.0:
+    if meet != 2 and runner["fsi"] < 97.0:
         reasons.append(f"막판 방전 위험 ({runner['fsi']:.1f}%)")
     if runner["sos"] <= -2.0:
         reasons.append(f"약편성 거품 ({runner['sos']:+.1f})")
@@ -1434,7 +1434,7 @@ def build_race_payload(
         # 건조 주로(<=5%)에서는 추입 +0.8 / 선행 -0.6 추가
         if track_moisture <= 5:
             x["pai"] = round(x["pai"] + (0.8 if x["style"] == "추입" else (-0.6 if x["style"] == "선행" else 0.0)), 1)
-        x["risk"] = eval_horse_6axes(x, dist)
+        x["risk"] = eval_horse_6axes(x, dist, meet)
 
     # 공정 승률·배당 산출 (보정된 다변량 스코어 + 현실적 온도 T=6.2)
     raw_odds = [r.get("winOdds") for r in runners]
@@ -1474,9 +1474,9 @@ def build_race_payload(
         rating_term = ((x["rating"] - race_avg_rating) * 0.06) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
         prior_penalty = -2.2 if x.get("tasfSource") == "prior" else 0.0
 
-        # 부경(meet=3)은 직선주로가 500m로 길어 막판버팀(FSI) 비중 상향·선행편향(PAI) 완화
-        pai_w = 0.40 if meet == 3 else 0.50
-        fsi_w = 0.22 if meet == 3 else 0.14
+        # 부경(meet=3)은 직선주로가 500m로 길어 FSI 상향·PAI 완화 / 제주(meet=2)는 실측 구간기록 화면 표시 유지 + 120%+ 복승 엔진 보존을 위해 점수 가중치 0 고정
+        pai_w = 0.0 if meet == 2 else (0.40 if meet == 3 else 0.50)
+        fsi_w = 0.0 if meet == 2 else (0.22 if meet == 3 else 0.14)
 
         s = (
             0.62 * x["tasf"]
