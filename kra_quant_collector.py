@@ -1190,9 +1190,13 @@ def build_race_payload(
                     return round(raw_g3, 1)
                 return None
             if p_meet == 2 and p_rc_time and p_rc_time > 50.0:
+                # KRA API의 jeG3fTime은 출발~600m전 누적시간 → 실제 막판 600m(rc_time - acc) 우선 변환
                 cand = p_rc_time - raw_g3
-                if 44.0 <= cand <= 58.0 and not (44.0 <= raw_g3 <= 58.0):
+                if 43.0 <= cand <= 62.0:
                     return round(cand, 1)
+                if 43.0 <= raw_g3 <= 62.0:
+                    return round(raw_g3, 1)
+                return None
             return round(raw_g3, 1) if raw_g3 > 20.0 else None
 
         s1f_vals = [safe_float(x.get("s1f")) for x in past if (safe_float(x.get("s1f")) or 0) > 5.0]
@@ -1203,7 +1207,7 @@ def build_race_payload(
         if meet == 2:
             # 제주마(S1F 17.0~18.2초) 실측 기준 (과거 한라마 14초대 혼재 시 자동 분기)
             if avg_s1f >= 15.8:
-                s1f_fast_cut, s1f_mid_cut = 17.4, 17.8
+                s1f_fast_cut, s1f_mid_cut = 17.1, 17.5
             else:
                 s1f_fast_cut, s1f_mid_cut = 14.3, 14.9
         else:
@@ -1214,7 +1218,7 @@ def build_race_payload(
 
         def _std_g3f_for_run(r_meet: int, r_dist: int, r_moist: int) -> float:
             if r_meet == 2:
-                anchors = [(800, 48.0), (900, 49.2), (1000, 50.4), (1110, 51.4), (1200, 52.2)]
+                anchors = [(800, 48.0), (900, 49.2), (1000, 50.4), (1110, 51.4), (1200, 52.2), (1400, 53.5)]
             else:
                 anchors = [(1000, 36.8), (1200, 37.8), (1300, 38.2), (1400, 38.6), (1600, 39.2), (1700, 39.5), (1800, 39.8), (2000, 40.3)]
             d_val = r_dist if r_dist > 0 else dist
@@ -1679,9 +1683,9 @@ def collect_results(
             "dist": dist,
             "ord": ord_num,
             "rc_time": rc_time,
-            "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "jeS1fAccTime", "jjS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
-            "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "jeG3fAccTime", "jjG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
-            "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fAccTime", "jeG1fAccTime", "jjG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
+            "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fTime", "buS1fAccTime", "jeS1fTime", "jeS1fAccTime", "jjS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
+            "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fTime", "buG3fAccTime", "jeG3fTime", "jeG3fAccTime", "jjG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+            "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fTime", "buG1fAccTime", "jeG1fTime", "jeG1fAccTime", "jjG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
             "wg_budam": wg_budam,
             "wg_hr": wg_hr,
             "track_cond": track_str,
@@ -2320,8 +2324,9 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                         "dist": dist,
                         "ord": ord_num,
                         "rc_time": rc_time,
-                        "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fAccTime", "jeS1fAccTime", "jjS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
-                        "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fAccTime", "jeG3fAccTime", "jjG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+                        "s1f": extract_first_float(row, ["s1f", "seS1fAccTime", "buS1fTime", "buS1fAccTime", "jeS1fTime", "jeS1fAccTime", "jjS1fAccTime", "sjS1fAccTime", "s1fAccTime", "rcTimeS1f"]),
+                        "g3f": extract_first_float(row, ["g3f", "seG3fAccTime", "buG3fTime", "buG3fAccTime", "jeG3fTime", "jeG3fAccTime", "jjG3fAccTime", "sjG3fAccTime", "g3fAccTime", "rcTimeG3f"]),
+                        "g1f": extract_first_float(row, ["g1f", "seG1fAccTime", "buG1fTime", "buG1fAccTime", "jeG1fTime", "jeG1fAccTime", "jjG1fAccTime", "sjG1fAccTime", "g1fAccTime", "rcTimeG1f"]),
                         "wg_budam": wg_budam,
                         "wg_hr": wg_hr,
                         "track_cond": track_str,
