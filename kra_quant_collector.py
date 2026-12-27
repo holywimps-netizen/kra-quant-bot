@@ -471,6 +471,7 @@ def fetch_chulma_enrichment(
             "wgtIndec": safe_float(row.get("wgtIndec")),
             "trainCount": safe_int(row.get("trngTcnt"), 0),
             "ptinCycl": safe_int(row.get("ptinCycl"), 0),
+            "startTime": _extract_start_time_from_row(row),
         }
         if hr_no:
             enriched[(rc_no, hr_no)] = info
@@ -1057,6 +1058,40 @@ def assign_3tier_strategy(runners: List[Dict[str, Any]], dist: int, volatility: 
 # 경주 페이로드 조립 (8대 지표 + 6축 변수 + 공정승률 + 3계층)
 # ============================================================================
 
+
+def _format_start_time(raw: Any) -> str:
+    """KRA 출발시각(예: '1035', '935', '10:35', '103500')을 'HH:MM' 문자열로 정규화합니다."""
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s or s in ("0", "0000", "00:00", "-"):
+        return ""
+    m = re.match(r"^(\d{1,2}):(\d{2})", s)
+    if m:
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if 8 <= hh <= 22 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+        return ""
+    digits = re.sub(r"\D", "", s)
+    if len(digits) == 3:
+        digits = "0" + digits
+    if len(digits) in (4, 6):
+        hh, mm = int(digits[:2]), int(digits[2:4])
+        if 8 <= hh <= 22 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+    return ""
+
+
+def _extract_start_time_from_row(row: Dict[str, Any]) -> str:
+    if not isinstance(row, dict):
+        return ""
+    for k in ("schStTime", "stTime", "startTime", "rcStTime", "raceStTime", "chulbalTime", "rcStartTime"):
+        v = _format_start_time(row.get(k))
+        if v:
+            return v
+    return ""
+
+
 def build_race_payload(
     rc_date: str,
     meet: int,
@@ -1075,6 +1110,12 @@ def build_race_payload(
     first = runners[0] if runners else {}
     dist = safe_int(first.get("rcDist"), 0)
     grade = str(first.get("rank") or "")
+    start_time = _extract_start_time_from_row(first)
+    if not start_time and chulma_map:
+        for (c_rno, _), c_info in chulma_map.items():
+            if c_rno == rc_no and c_info.get("startTime"):
+                start_time = str(c_info["startTime"])
+                break
 
     t_info = track_info or {}
     track_moisture = t_info.get("moisture")
@@ -1542,6 +1583,7 @@ def build_race_payload(
             "meetName": MEET_NAMES.get(meet, str(meet)),
             "dist": dist,
             "grade": grade,
+            "startTime": start_time,
             "trackInfo": {
                 "moisture": track_moisture,
                 "condLabel": cond_label,
