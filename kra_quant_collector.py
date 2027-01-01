@@ -1199,7 +1199,7 @@ def build_race_payload(
 
         prev_dist = safe_int(past[0].get("dist"), dist) if past else dist
         dist_change = abs(dist - prev_dist) >= 200
-        # v4.7-test: 단거리만 뛰던 말의 +300m↑ 첫 중장거리(1600m+) 도전 감점 (서울·부경 전용, 제주 제외)
+        # v4.7-final: 단거리만 뛰던 말의 +300m↑ 첫 중장거리(1600m+) 도전 감점 (서울·부경 전용, 제주 제외)
         past_dists = [safe_int(px.get("dist"), 0) for px in past if safe_int(px.get("dist"), 0) > 0]
         dist_stretch_pen = 0.0
         if meet != 2 and dist >= 1600 and past_dists:
@@ -1251,8 +1251,7 @@ def build_race_payload(
             return round(raw_g3, 1) if raw_g3 > 20.0 else None
 
         def _std_s1f_for_busan(r_dist: int, r_moist: int) -> float:
-            # v4.7-test: 부경 실측 중앙값 기반 +0.35초 현실화 (1200m 14.00 ~ 1800m 14.65)
-            anchors = [(1000, 13.75), (1200, 14.00), (1300, 14.15), (1400, 14.25), (1600, 14.45), (1700, 14.55), (1800, 14.65), (2000, 14.80)]
+            anchors = [(1000, 13.45), (1200, 13.65), (1300, 13.75), (1400, 13.85), (1600, 14.10), (1700, 14.20), (1800, 14.30), (2000, 14.45)]
             d_val = r_dist if r_dist > 0 else dist
             if d_val <= anchors[0][0]:
                 base = anchors[0][1]
@@ -1274,10 +1273,9 @@ def build_race_payload(
         avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (17.6 if meet == 2 else 13.8)
         avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (50.4 if meet == 2 else 38.5)
         avg_delta_s1f = 0.0
-        has_real_s1f = False
 
         if meet == 3:
-            # v4.7-test 부경 전용: 현실화된 거리·함수율 표준 S-1F 대비 편차(ΔS-1F) 산출 후 2차 패스에서 경주 내 상대 보정 결합
+            # v4.6-final 부경 전용: 과거 경주별 거리·함수율 표준 S-1F 대비 편차(ΔS-1F)로 각질 분류 (24주 180.8%·축1-가치2 230.3% 실증)
             s1f_deltas: List[float] = []
             for px in past:
                 sv = safe_float(px.get("s1f"))
@@ -1285,11 +1283,10 @@ def build_race_payload(
                     p_dist = safe_int(px.get("dist"), dist)
                     p_moist = parse_moisture_from_track(px.get("track_cond"))
                     s1f_deltas.append(sv - _std_s1f_for_busan(p_dist, p_moist))
-            has_real_s1f = bool(s1f_deltas)
             avg_delta_s1f = (sum(s1f_deltas) / len(s1f_deltas)) if s1f_deltas else 0.0
             s1f_fast_cut, s1f_mid_cut = 13.6, 14.1
-            style = "선행" if avg_delta_s1f <= -0.20 else ("선입" if avg_delta_s1f <= 0.25 else "추입")
-            can_stalk = bool(s1f_deltas and any(d > -0.20 for d in s1f_deltas))
+            style = "선행" if avg_delta_s1f <= -0.15 else ("선입" if avg_delta_s1f <= 0.30 else "추입")
+            can_stalk = bool(s1f_deltas and any(d > -0.15 for d in s1f_deltas))
         else:
             # 서울(1)·제주(2): v4.3-final 검증 기준 100% 보존 (제주 152.9% · 서울 69.5%)
             if meet == 2:
@@ -1471,8 +1468,6 @@ def build_race_payload(
             "canStalk": can_stalk,
             "g3f": avg_g3f,
             "_g3fRatio": g3f_ratio_avg,
-            "_avgDeltaS1f": avg_delta_s1f,
-            "_hasRealS1f": has_real_s1f,
             "_distStretchPen": dist_stretch_pen,
             "distChange": dist_change,
             "recent5": [safe_int(x.get("ord"), 9) for x in past[:5]],
@@ -1497,25 +1492,7 @@ def build_race_payload(
                 expected_spd = race_top_base - (min(lo, 10) - 1) * 1.4
             x["sos"] = round(max(-6.0, min(6.5, (ls - expected_spd) * 0.45)), 1)
 
-    # v4.7-test 부경 전용 2차 패스: 거리 표준(60%) + 경주 내 상대 초반(40%) 결합 각질 보정 (하위등급 선행 0두 쏠림 해소)
-    if meet == 3:
-        real_deltas = [x["_avgDeltaS1f"] for x in active_scored if x.get("_hasRealS1f")]
-        race_avg_delta = (sum(real_deltas) / len(real_deltas)) if len(real_deltas) >= 4 else 0.0
-        for x in scored:
-            d_val = x.pop("_avgDeltaS1f", 0.0)
-            has_r = x.pop("_hasRealS1f", False)
-            if not x.get("scratched") and has_r:
-                eff_d = d_val - 0.40 * race_avg_delta
-                new_style = "선행" if eff_d <= -0.20 else ("선입" if eff_d <= 0.25 else "추입")
-                if new_style != x["style"]:
-                    x["style"] = new_style
-                    x["gpb"] = _calc_gpb(meet, dist, x["gate"], new_style, track_moisture)
-    else:
-        for x in scored:
-            x.pop("_avgDeltaS1f", None)
-            x.pop("_hasRealS1f", None)
-
-    # 전개 유불리(PAI) & 개별 6축 변수 판정 (v4.7-test: 부경 거리별+상대 S-1F·선행0두 분리·추입 G-3F / 서울·제주 v4.3-final 보존)
+    # 전개 유불리(PAI) & 개별 6축 변수 판정 (v4.6-final: 부경만 선행0두 분리 + 추입 G-3F 가산 / 서울·제주는 v4.3-final 보존)
     front_count = sum(1 for x in active_scored if x["style"] == "선행")
     for x in scored:
         g3_rat = x.pop("_g3fRatio", None)
@@ -1777,7 +1754,7 @@ def _calc_bfi(
             days_since = (cur_d - prev_d).days
         except ValueError:
             days_since = None
-    # v4.7-test: KRA 성적 API 누락으로 days_since가 65일↑ 오탐 시 출마표 실제 출주주기(1~8주) 우선 신뢰
+    # v4.7-final: KRA 성적 API 누락으로 days_since가 65일↑ 오탐 시 출마표 실제 출주주기(1~8주) 우선 신뢰
     if ptin_cycl and 1 <= ptin_cycl <= 8:
         cycl_days = ptin_cycl * 7
         if days_since is None or (days_since >= 65 and cycl_days < 65):
@@ -2018,7 +1995,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v4.7-TEST] 부경 S-1F 현실화(+상대보정) + ptinCycl 휴양오탐 수정 + 첫 장거리(+300m↑) 감점 시뮬레이션 시작")
+    print(f"[BACKTEST v4.7-FINAL] 부경 v4.6 S-1F + 첫 장거리(+300m↑) 감점 + ptinCycl 휴양오탐 수정 + 제주 v4.3 보존")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
