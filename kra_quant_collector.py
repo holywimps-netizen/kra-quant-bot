@@ -1240,22 +1240,54 @@ def build_race_payload(
                 return None
             return round(raw_g3, 1) if raw_g3 > 20.0 else None
 
-        s1f_vals = [safe_float(x.get("s1f")) for x in past if (safe_float(x.get("s1f")) or 0) > 5.0]
+        def _std_s1f_for_run(r_meet: int, r_dist: int, r_moist: int, raw_s1f_val: float) -> float:
+            if r_meet == 2:
+                if raw_s1f_val >= 15.8:
+                    anchors = [(800, 16.9), (900, 17.1), (1000, 17.3), (1110, 17.5), (1200, 17.7), (1400, 18.0)]
+                else:
+                    anchors = [(800, 14.1), (900, 14.3), (1000, 14.5), (1110, 14.6), (1200, 14.7), (1400, 14.9)]
+            else:
+                anchors = [(1000, 13.45), (1200, 13.65), (1300, 13.75), (1400, 13.85), (1600, 14.10), (1700, 14.20), (1800, 14.30), (2000, 14.45)]
+            d_val = r_dist if r_dist > 0 else dist
+            if d_val <= anchors[0][0]:
+                base = anchors[0][1]
+            elif d_val >= anchors[-1][0]:
+                base = anchors[-1][1]
+            else:
+                base = anchors[-1][1]
+                for idx_a in range(len(anchors) - 1):
+                    d0, t0 = anchors[idx_a]
+                    d1, t1 = anchors[idx_a + 1]
+                    if d0 <= d_val <= d1:
+                        base = t0 + (t1 - t0) * ((d_val - d0) / max(d1 - d0, 1))
+                        break
+            moist_adj = max(-0.25, min(0.15, (6.0 - float(r_moist)) * 0.018))
+            return base + moist_adj
+
+        s1f_vals: List[float] = []
+        s1f_deltas: List[float] = []
+        for px in past:
+            sv = safe_float(px.get("s1f"))
+            if sv and sv > 5.0:
+                s1f_vals.append(sv)
+                p_dist = safe_int(px.get("dist"), dist)
+                p_meet = safe_int(px.get("meet"), meet) or meet
+                p_moist = parse_moisture_from_track(px.get("track_cond"))
+                s1f_deltas.append(sv - _std_s1f_for_run(p_meet, p_dist, p_moist, sv))
+
         g3f_vals = [g for g in (_normalize_g3f(x, meet) for x in past) if g is not None]
         avg_s1f = round(sum(s1f_vals) / len(s1f_vals), 1) if s1f_vals else (17.6 if meet == 2 else 13.8)
         avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (50.4 if meet == 2 else 38.5)
+        avg_delta_s1f = (sum(s1f_deltas) / len(s1f_deltas)) if s1f_deltas else 0.0
 
+        # v4.6-pace-test: 과거 경주별 거리·함수율 표준 S-1F 대비 편차(ΔS-1F)로 각질 분류
         if meet == 2:
-            # 제주마(S1F 17.0~18.2초) 실측 기준 (과거 한라마 14초대 혼재 시 자동 분기)
-            if avg_s1f >= 15.8:
-                s1f_fast_cut, s1f_mid_cut = 17.1, 17.5
-            else:
-                s1f_fast_cut, s1f_mid_cut = 14.3, 14.9
+            fast_delta_cut, mid_delta_cut = -0.20, 0.25
         else:
-            s1f_fast_cut, s1f_mid_cut = 13.6, 14.1
-        style = "선행" if avg_s1f <= s1f_fast_cut else ("선입" if avg_s1f <= s1f_mid_cut else "추입")
-        # v3.6 선행·선입 겸용(자유형) 여부: 과거 경주 중 선입 구간(s1f > s1f_fast_cut) 주행 이력 존재 시 True
-        can_stalk = bool(s1f_vals and any(v > s1f_fast_cut for v in s1f_vals))
+            fast_delta_cut, mid_delta_cut = -0.15, 0.30
+        style = "선행" if avg_delta_s1f <= fast_delta_cut else ("선입" if avg_delta_s1f <= mid_delta_cut else "추입")
+        # 선행·선입 겸용(자유형) 여부: 과거 경주 중 거리 기준 선입 이상 구간 주행 이력 존재 시 True
+        can_stalk = bool(s1f_deltas and any(d > fast_delta_cut for d in s1f_deltas))
 
         def _std_g3f_for_run(r_meet: int, r_dist: int, r_moist: int) -> float:
             if r_meet == 2:
@@ -1323,6 +1355,7 @@ def build_race_payload(
             return base + moist_adj
 
         run_fsi_ratios: List[float] = []
+        run_g3f_ratios: List[float] = []
         for px in past:
             g3 = _normalize_g3f(px, meet)
             g1 = _normalize_g1f(px, meet)
@@ -1334,6 +1367,7 @@ def build_race_payload(
             if g3 and g3 > 20.0:
                 std_g3 = _std_g3f_for_run(p_meet, p_dist, p_moist)
                 g3_ratio = (std_g3 / max(g3, 31.0)) * 100.0
+                run_g3f_ratios.append(g3_ratio)
             if g1 and g1 > 10.0:
                 std_g1 = _std_g1f_for_run(p_meet, p_dist, p_moist)
                 g1_ratio = (std_g1 / max(g1, 11.0)) * 100.0
@@ -1345,12 +1379,14 @@ def build_race_payload(
             elif g1_ratio is not None:
                 run_fsi_ratios.append(g1_ratio)
 
-        pace_hold_bonus = max(-1.0, min(1.5, (s1f_mid_cut - avg_s1f) * 0.9))
+        # v4.6-pace-test: 앞선 버팀 보너스는 유지하되 추입마의 초반 느림에 대한 이중 감점(음수) 제거
+        pace_hold_bonus = max(0.0, min(1.2, (-avg_delta_s1f) * 0.8))
         if run_fsi_ratios:
             fsi = round((sum(run_fsi_ratios) / len(run_fsi_ratios)) + pace_hold_bonus, 1)
         else:
             fsi = round(98.5 + pace_hold_bonus * 0.5, 1)
         fsi = max(88.0, min(108.0, fsi))
+        g3f_ratio_avg = round(sum(run_g3f_ratios) / len(run_g3f_ratios), 2) if run_g3f_ratios else None
 
         # ④ 직전편성(SOS): 경주 등급·평균 스피드 상대 기준선으로 2차 패스에서 산출 (v4.1)
         sos = 0.0
@@ -1418,6 +1454,7 @@ def build_race_payload(
             "s1f": avg_s1f,
             "canStalk": can_stalk,
             "g3f": avg_g3f,
+            "_g3fRatio": g3f_ratio_avg,
             "distChange": dist_change,
             "recent5": [safe_int(x.get("ord"), 9) for x in past[:5]],
         }
@@ -1441,13 +1478,25 @@ def build_race_payload(
                 expected_spd = race_top_base - (min(lo, 10) - 1) * 1.4
             x["sos"] = round(max(-6.0, min(6.5, (ls - expected_spd) * 0.45)), 1)
 
-    # 전개 유불리(PAI) & 개별 6축 변수 판정
+    # 전개 유불리(PAI) & 개별 6축 변수 판정 (v4.6-pace-test: 선행 0두 분리 + 추입 거리별 G-3F 가산점 연동)
     front_count = sum(1 for x in active_scored if x["style"] == "선행")
+    straight_mult = 0.65 if meet == 3 else (0.55 if meet == 2 else 0.45)
     for x in scored:
+        g3_rat = x.pop("_g3fRatio", None)
         if x.get("scratched"):
             x["pai"] = 0.0
             x["risk"] = {"level": "none", "count": 0, "reasons": ["출전취소/제외"]}
             continue
+
+        # 추입마의 거리별 표준 G-3F 대비 강점(kick_bonus) 산출
+        closer_kick = 0.0
+        if x["style"] == "추입":
+            kick_base = (g3_rat - 100.0) if g3_rat is not None else (float(x.get("fsi") or 98.5) - 100.0)
+            if kick_base > 0.5:
+                closer_kick = round(min(2.8, (kick_base - 0.5) * straight_mult), 1)
+            elif kick_base < -1.0:
+                closer_kick = round(max(-1.0, (kick_base + 1.0) * 0.3), 1)
+
         if front_count >= 4:
             if x["style"] == "선행":
                 if x.get("canStalk") and x["gate"] <= 6:
@@ -1455,7 +1504,7 @@ def build_race_payload(
                 else:
                     x["pai"] = round(-5.5 - (0.5 if x["gate"] >= 8 else 0.0), 1)
             elif x["style"] == "추입":
-                x["pai"] = 4.5
+                x["pai"] = round(4.5 + closer_kick * 0.5, 1)
             else:  # 선입: 황금 2선 포켓(1~6번) 가산, 외곽(8번↑) 감점
                 x["pai"] = 3.4 if x["gate"] <= 6 else (2.2 if x["gate"] == 7 else 1.0)
         elif front_count == 3:
@@ -1465,13 +1514,17 @@ def build_race_payload(
                 else:
                     x["pai"] = round(-4.2 - (0.4 if x["gate"] >= 8 else 0.0), 1)
             elif x["style"] == "추입":
-                x["pai"] = 3.2
+                x["pai"] = round(3.2 + closer_kick * 0.5, 1)
             else:  # 선입: 3선행 경합 시 안쪽·중간(1~6번) 가산, 외곽(8번↑) 감점
                 x["pai"] = 2.6 if x["gate"] <= 6 else (1.6 if x["gate"] == 7 else 0.6)
-        elif front_count <= 1:
-            x["pai"] = 5.0 if x["style"] == "선행" else (-2.5 if x["style"] == "추입" else 1.0)
+        elif front_count == 1:
+            # 진짜 단독 선행: 선행 강유리, 추입은 기본 -2.0하되 G-3F 강추입마는 보정
+            x["pai"] = 4.5 if x["style"] == "선행" else (round(-2.0 + closer_kick, 1) if x["style"] == "추입" else 1.0)
+        elif front_count == 0:
+            # 선행 0두(전원 선입·추입 슬로페이스): 추입 일괄 감점 대폭 완화 + G-3F 강점 가산
+            x["pai"] = round(-0.5 + closer_kick, 1) if x["style"] == "추입" else 0.8
         else:
-            x["pai"] = 1.5 if x["style"] == "선행" else (0.5 if x["style"] == "선입" else -0.8)
+            x["pai"] = 1.5 if x["style"] == "선행" else (0.5 if x["style"] == "선입" else round(-0.6 + closer_kick, 1))
         # 건조 주로(<=5%)에서는 추입 +0.8 / 선행 -0.6 추가
         if track_moisture <= 5:
             x["pai"] = round(x["pai"] + (0.8 if x["style"] == "추입" else (-0.6 if x["style"] == "선행" else 0.0)), 1)
@@ -1515,9 +1568,9 @@ def build_race_payload(
         rating_term = ((x["rating"] - race_avg_rating) * 0.06) if (x["rating"] > 0 and race_avg_rating > 0) else 0.0
         prior_penalty = -2.2 if x.get("tasfSource") == "prior" else 0.0
 
-        # 부경(meet=3)은 직선주로가 500m로 길어 FSI 상향·PAI 완화 / 제주(meet=2)는 실측 구간기록 화면 표시 유지 + 120%+ 복승 엔진 보존을 위해 점수 가중치 0 고정
-        pai_w = 0.0 if meet == 2 else (0.40 if meet == 3 else 0.50)
-        fsi_w = 0.0 if meet == 2 else (0.22 if meet == 3 else 0.14)
+        # v4.6-pace-test: 서울·부경·제주 전 경마장 거리별 S-1F + 추입 G-3F + 제주 막판 FSI/PAI 동시 백테스트
+        pai_w = 0.15 if meet == 2 else (0.40 if meet == 3 else 0.45)
+        fsi_w = 0.18 if meet == 2 else (0.24 if meet == 3 else 0.18)
 
         s = (
             0.62 * x["tasf"]
@@ -1898,7 +1951,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v3.5-UPSET] 누수 0% 워크포워드 시뮬레이션 시작")
+    print(f"[BACKTEST v4.6-PACE-TEST] 거리별 S-1F + 선행0두 분리 + 추입 G-3F + 제주 FSI/PAI 시뮬레이션 시작")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
