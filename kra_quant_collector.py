@@ -1138,9 +1138,14 @@ def build_race_payload(
         if rt > 0:
             ratings_all.append(rt)
         past = [x for x in history_map.get(hr_no, []) if str(x.get("rc_date") or "") < rc_date]
-        spds = _compute_past_speeds(past, meet)
-        if spds:
-            known_tasfs.append(_recency_weighted_tasf(spds))
+        if meet == 1:
+            spds, seoul_t = _compute_seoul_tasf_v48(past, dist)
+            if seoul_t is not None:
+                known_tasfs.append(seoul_t)
+        else:
+            spds = _compute_past_speeds(past, meet)
+            if spds:
+                known_tasfs.append(_recency_weighted_tasf(spds))
 
     known_tasfs.sort()
     race_median_tasf = known_tasfs[len(known_tasfs) // 2] if known_tasfs else 84.0
@@ -1163,13 +1168,17 @@ def build_race_payload(
         extra = chulma_map.get((rc_no, hr_no)) or chulma_map.get((rc_no, f"G:{gate_num}")) or chulma_map.get((rc_no, f"N:{hr_nm_key}")) or {}
         jk_chg = jockey_chg_map.get((rc_no, gate_num), {})
 
-        # ① 보정스피드(TASF): 경마장·거리·함수율·부중 보정 + 최근성 가중
-        valid_speeds = _compute_past_speeds(past, meet)
+        # ① 보정스피드(TASF): 경마장·거리·함수율·부중 보정 + 최근성 가중 (서울 meet==1은 v4.8-seoul-test 적용)
+        if meet == 1:
+            valid_speeds, seoul_raw_tasf = _compute_seoul_tasf_v48(past, dist)
+        else:
+            valid_speeds = _compute_past_speeds(past, meet)
+            seoul_raw_tasf = None
         trial = trial_map.get(hr_no)
         rating_val = safe_int(r.get("rating"), 0)
 
         if valid_speeds:
-            raw_tasf = _recency_weighted_tasf(valid_speeds)
+            raw_tasf = seoul_raw_tasf if (meet == 1 and seoul_raw_tasf is not None) else _recency_weighted_tasf(valid_speeds)
             # v3.6 소표본(1~2전) 과대평가 수축 보정 (경주 중앙값 방향으로 1전 35% / 2전 15% 수축)
             if len(valid_speeds) == 1:
                 tasf = round(raw_tasf * 0.65 + race_median_tasf * 0.35, 1)
@@ -1209,6 +1218,17 @@ def build_race_payload(
                 dist_stretch_pen = -2.4 if stretch_m >= 400 else -1.6
                 if len(past_dists) <= 2:
                     dist_stretch_pen = max(-3.0, dist_stretch_pen - 0.6)
+        if meet == 1 and past_dists:
+            max_past_dist = max(past_dists)
+            stretch_m = dist - max_past_dist
+            if dist >= 1400 and dist_stretch_pen == 0.0 and 200 <= stretch_m < 300:
+                dist_stretch_pen = -1.5 if len(past_dists) <= 2 else -1.1
+            same_dist_top3 = any(
+                abs(safe_int(px.get("dist"), 0) - dist) <= 100 and 1 <= safe_int(px.get("ord"), 99) <= 3
+                for px in past
+            )
+            if same_dist_top3:
+                dist_stretch_pen += 1.0
 
         # 기수·조교사 성적 및 기수 업그레이드
         cur_jockey = jk_chg.get("jkAft") or str(r.get("jkName") or "").strip()
@@ -1274,15 +1294,16 @@ def build_race_payload(
         avg_g3f = round(sum(g3f_vals) / len(g3f_vals), 1) if g3f_vals else (50.4 if meet == 2 else 38.5)
         avg_delta_s1f = 0.0
 
-        if meet == 3:
-            # v4.6-final 부경 전용: 과거 경주별 거리·함수율 표준 S-1F 대비 편차(ΔS-1F)로 각질 분류 (24주 180.8%·축1-가치2 230.3% 실증)
+        if meet in (1, 3):
+            # v4.6-final 부경(3) + v4.8-seoul-test 서울(1) 직선 500m 거리·함수율 표준 S-1F 편차(ΔS-1F) 각질 분류
+            s1f_offset = 0.10 if meet == 1 else 0.0
             s1f_deltas: List[float] = []
             for px in past:
                 sv = safe_float(px.get("s1f"))
                 if sv and sv > 5.0:
                     p_dist = safe_int(px.get("dist"), dist)
                     p_moist = parse_moisture_from_track(px.get("track_cond"))
-                    s1f_deltas.append(sv - _std_s1f_for_busan(p_dist, p_moist))
+                    s1f_deltas.append(sv - (_std_s1f_for_busan(p_dist, p_moist) + s1f_offset))
             avg_delta_s1f = (sum(s1f_deltas) / len(s1f_deltas)) if s1f_deltas else 0.0
             s1f_fast_cut, s1f_mid_cut = 13.6, 14.1
             style = "선행" if avg_delta_s1f <= -0.15 else ("선입" if avg_delta_s1f <= 0.30 else "추입")
@@ -1501,7 +1522,7 @@ def build_race_payload(
             x["risk"] = {"level": "none", "count": 0, "reasons": ["출전취소/제외"]}
             continue
 
-        if meet == 3:
+        if meet in (1, 3):
             closer_kick = 0.0
             if x["style"] == "추입":
                 kick_base = (g3_rat - 100.0) if g3_rat is not None else (float(x.get("fsi") or 98.5) - 100.0)
@@ -1606,9 +1627,9 @@ def build_race_payload(
         prior_penalty = -2.2 if x.get("tasfSource") == "prior" else 0.0
         dist_stretch_term = float(x.pop("_distStretchPen", 0.0) or 0.0)
 
-        # v4.6-final 하이브리드: 부경(3) v4.6 직선500m 추입 3F 강화(180.8%) / 제주(2)·서울(1) v4.3-final 100% 보존(제주 152.9% · 서울 69.5%)
-        pai_w = 0.0 if meet == 2 else (0.40 if meet == 3 else 0.50)
-        fsi_w = 0.0 if meet == 2 else (0.24 if meet == 3 else 0.14)
+        # v4.8-seoul-test: 부경(3)·제주(2) 100% 보존 / 서울(1) 직선 500m pai_w=0.40·fsi_w=0.22 적용
+        pai_w = 0.0 if meet == 2 else 0.40
+        fsi_w = 0.0 if meet == 2 else (0.24 if meet == 3 else 0.22)
 
         s = (
             0.62 * x["tasf"]
@@ -1711,6 +1732,53 @@ def _recency_weighted_tasf(valid_speeds: List[float]) -> float:
     weights = [0.50, 0.32, 0.18][:len(top3)]
     w_sum = sum(weights)
     return round(sum(s * w for s, w in zip(top3, weights)) / w_sum, 1)
+
+
+def _compute_seoul_tasf_v48(past: List[Dict[str, Any]], target_dist: int) -> Tuple[List[float], Optional[float]]:
+    """v4.8-seoul-test 전용(meet==1): 일별 주로편차(daily_var_sec) + 우승마 상대속도(30%) + 동거리(±100m) 가중 TASF."""
+    weighted_items: List[Tuple[float, float]] = []
+    raw_speeds: List[float] = []
+    for x in past:
+        rc_t = safe_float(x.get("rc_time"))
+        d = safe_int(x.get("dist"), 0)
+        m = safe_int(x.get("meet"), 1) or 1
+        moist = parse_moisture_from_track(x.get("track_cond"))
+        wg = safe_float(x.get("wg_budam"))
+        sp = None
+        if rc_t and rc_t > 10.0 and d > 0:
+            par = get_par_time(m, d)
+            adj_t = rc_t
+            dist_scale = d / 1200.0
+            if moist is not None:
+                adj_t += (moist - 7) * 0.075 * dist_scale
+            d_var = safe_float(x.get("daily_var_sec"))
+            if d_var is not None:
+                # daily_var_sec = (당일 실제기록 - 기준기록) 중앙값. 빠른 날(<0)이면 adj_t에 시간을 더해 거품 제거
+                adj_t -= d_var * dist_scale
+            if wg is not None and 45.0 <= wg <= 65.0:
+                adj_t -= (wg - 54.0) * 0.065
+            abs_spd = max(45.0, min(115.0, 90.0 + (par - adj_t) * 4.0))
+            win_t = safe_float(x.get("win_time"))
+            if win_t and win_t > 10.0 and rc_t >= win_t - 0.05:
+                rel_gap = max(0.0, rc_t - win_t)
+                rel_spd = max(55.0, min(96.0, 93.0 - rel_gap * 5.0))
+                sp = round(0.70 * abs_spd + 0.30 * rel_spd, 1)
+            else:
+                sp = round(abs_spd, 1)
+        elif safe_float(x.get("speed_rating")) is not None:
+            sp = safe_float(x.get("speed_rating"))
+        if sp is not None:
+            raw_speeds.append(sp)
+            diff_d = abs(d - target_dist) if (d > 0 and target_dist > 0) else 0
+            d_mult = 1.25 if diff_d <= 100 else (1.00 if diff_d <= 200 else 0.72)
+            weighted_items.append((sp, d_mult))
+    if not weighted_items:
+        return [], None
+    top3 = weighted_items[:3]
+    base_w = [0.50, 0.32, 0.18][:len(top3)]
+    num = sum(sp * (bw * dm) for (sp, dm), bw in zip(top3, base_w))
+    den = sum(bw * dm for (_, dm), bw in zip(top3, base_w)) or 1.0
+    return raw_speeds, round(num / den, 1)
 
 
 def _calc_gpb(meet: int, dist: int, gate_num: int, style: str, track_moisture: int) -> float:
@@ -1995,7 +2063,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         cur += dt.timedelta(days=1)
 
     print(f"======================================================================")
-    print(f"[BACKTEST v4.7-FINAL] 부경 v4.6 S-1F + 첫 장거리(+300m↑) 감점 + ptinCycl 휴양오탐 수정 + 제주 v4.3 보존")
+    print(f"[BACKTEST v4.8-SEOUL-TEST] 부경 v4.6 S-1F + 첫 장거리(+300m↑) 감점 + ptinCycl 휴양오탐 수정 + 제주 v4.3 보존")
     print(f"  워밍업 포함 전체 구간: {dates[0]} ~ {dates[-1]} ({len(dates)}일) | 평가 시작일: {eval_start_str}")
     print(f"  운영 DB 쓰기: 0건 (읽기 전용 시뮬레이션)")
     print(f"======================================================================")
@@ -2055,6 +2123,12 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
         for m in (1, 2, 3)
     }
     # [8] 보정스피드(TASF) 1~4위 순위별 입상률(1/2/3/4착) 및 4위-5위 단층 격차 시뮬레이션
+    seoul_v48_diag: Dict[str, Any] = {
+        "by_grade": {g: {"races": 0, "go": 0, "cur_bets": 0, "cur_hits": 0, "cur_ret": 0.0, "cv2_bets": 0, "cv2_hits": 0, "cv2_ret": 0.0} for g in ("6등급", "5등급", "4등급", "3~1등급", "기타")},
+        "by_fade": {k: {"go": 0, "cur_bets": 0, "cur_hits": 0, "cur_ret": 0.0, "cv2_bets": 0, "cv2_hits": 0, "cv2_ret": 0.0} for k in ("fade_yes", "fade_no")},
+        "ex6_cur": {"go": 0, "bets": 0, "hits": 0, "ret": 0.0},
+        "ex6_cv2": {"go": 0, "bets": 0, "hits": 0, "ret": 0.0},
+    }
     tasf_rank_stats: Dict[int, Dict[str, Any]] = {
         m: {
             "races": 0,
@@ -2102,6 +2176,7 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
 
             jockey_stats, trainer_stats = people_cache.get(meet, ({}, {}))
             day_new_runs: List[Tuple[str, Dict[str, Any]]] = []
+            seoul_day_vars: List[float] = []
 
             for rc_no, rc_rows in sorted(by_rc.items()):
                 # 실제 완주마(1~20착) 검증
@@ -2217,6 +2292,66 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                         # 패턴 B: 축1-가치2 (2조합만, 조커 제외)
                         if core_g_list and val_gates:
                             _eval_qnl_set("core_val2", [(core_g_list[0], vg) for vg in val_gates[:2]])
+
+                        # [9] 서울(v4.8-SEOUL-TEST) 등급별·거품필터별 심층 집계
+                        if meet == 1:
+                            g_str = str(rec.get("grade") or "")
+                            if "6등급" in g_str:
+                                g_key = "6등급"
+                            elif "5등급" in g_str:
+                                g_key = "5등급"
+                            elif "4등급" in g_str:
+                                g_key = "4등급"
+                            elif any(k in g_str for k in ("1등급", "2등급", "3등급")):
+                                g_key = "3~1등급"
+                            else:
+                                g_key = "기타"
+                            bg = seoul_v48_diag["by_grade"][g_key]
+                            bg["go"] += 1
+                            bg["cur_bets"] += len(cur_pairs)
+                            cur_hit_div = 0.0
+                            for g1, g2 in cur_pairs:
+                                if g1 in top2_set and g2 in top2_set:
+                                    cur_hit_div = _extract_quinella_dividend(race_div_obj, g1, g2)
+                                    bg["cur_hits"] += 1
+                                    bg["cur_ret"] += cur_hit_div
+                                    break
+                            cv2_pairs = [(core_g_list[0], vg) for vg in val_gates[:2]] if (core_g_list and val_gates) else []
+                            cv2_hit_div = 0.0
+                            cv2_hit_flag = 0
+                            if cv2_pairs:
+                                bg["cv2_bets"] += len(cv2_pairs)
+                                for g1, g2 in cv2_pairs:
+                                    if g1 in top2_set and g2 in top2_set:
+                                        cv2_hit_div = _extract_quinella_dividend(race_div_obj, g1, g2)
+                                        cv2_hit_flag = 1
+                                        bg["cv2_hits"] += 1
+                                        bg["cv2_ret"] += cv2_hit_div
+                                        break
+                            f_key = "fade_yes" if (st.get("fadeGates") or []) else "fade_no"
+                            bf = seoul_v48_diag["by_fade"][f_key]
+                            bf["go"] += 1
+                            bf["cur_bets"] += len(cur_pairs)
+                            if cur_hit_div > 0:
+                                bf["cur_hits"] += 1
+                                bf["cur_ret"] += cur_hit_div
+                            if cv2_pairs:
+                                bf["cv2_bets"] += len(cv2_pairs)
+                                if cv2_hit_flag:
+                                    bf["cv2_hits"] += 1
+                                    bf["cv2_ret"] += cv2_hit_div
+                            if g_key != "6등급":
+                                seoul_v48_diag["ex6_cur"]["go"] += 1
+                                seoul_v48_diag["ex6_cur"]["bets"] += len(cur_pairs)
+                                if cur_hit_div > 0:
+                                    seoul_v48_diag["ex6_cur"]["hits"] += 1
+                                    seoul_v48_diag["ex6_cur"]["ret"] += cur_hit_div
+                                if cv2_pairs:
+                                    seoul_v48_diag["ex6_cv2"]["go"] += 1
+                                    seoul_v48_diag["ex6_cv2"]["bets"] += len(cv2_pairs)
+                                    if cv2_hit_flag:
+                                        seoul_v48_diag["ex6_cv2"]["hits"] += 1
+                                        seoul_v48_diag["ex6_cv2"]["ret"] += cv2_hit_div
 
                         # 패턴 C: 상위 3두 삼각박스 (Core1 + Core2/Value1 + Value2 -> 3조합)
                         tri_pool: List[int] = []
@@ -2447,6 +2582,20 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                                 feat_perf[fname]["top3_pool"] += 1
 
                 # 2) 평가가 끝난 뒤 해당 경주 기록을 in_mem_history에 누적 (다음 주 경주부터 사용)
+                rc_win_time = parse_race_time(valid_res[0][3].get("rcTime")) if valid_res else None
+                if meet == 1 and valid_res:
+                    top3_vars = []
+                    for o_i, _, _, r_i in valid_res[:3]:
+                        rt_i = parse_race_time(r_i.get("rcTime"))
+                        d_i = safe_int(r_i.get("rcDist"), 0)
+                        m_i = parse_moisture_from_track(str(r_i.get("track") or ""))
+                        if rt_i and rt_i > 10.0 and d_i > 0:
+                            par_i = get_par_time(1, d_i)
+                            ds_i = d_i / 1200.0
+                            adj_i = rt_i + ((m_i - 7) * 0.075 * ds_i if m_i is not None else 0.0)
+                            top3_vars.append((adj_i - par_i) / max(ds_i, 0.5))
+                    if top3_vars:
+                        seoul_day_vars.append(sum(top3_vars) / len(top3_vars))
                 for ord_num, _, _, row in valid_res:
                     hr_no = str(row.get("hrNo") or "").strip()
                     dist = safe_int(row.get("rcDist"), 0)
@@ -2472,9 +2621,17 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                         "jockey": str(row.get("jkName") or ""),
                         "trainer": str(row.get("trName") or ""),
                         "speed_rating": spd,
+                        "win_time": rc_win_time,
                     }))
 
+            seoul_daily_var = None
+            if meet == 1 and len(seoul_day_vars) >= 4:
+                sv_sorted = sorted(seoul_day_vars)
+                med_v = sv_sorted[len(sv_sorted) // 2]
+                seoul_daily_var = round(max(-1.8, min(1.8, med_v)), 2)
             for hr_no, run_obj in day_new_runs:
+                if meet == 1 and seoul_daily_var is not None:
+                    run_obj["daily_var_sec"] = seoul_daily_var
                 lst = in_mem_history.setdefault(hr_no, [])
                 lst.insert(0, run_obj)
                 if len(lst) > 8:
@@ -2677,6 +2834,23 @@ def run_backtest(weeks: int, service_key: str, worker_url: str, admin_key: str) 
                 groi = gb["qnl_ret"] / (gb["races"] * 6) * 100.0
                 g_parts.append(f"{glbl}({gb['races']}R): 복승박스 {gb['qnl_hits']/gb['races']*100:.1f}%(ROI {groi:.1f}%)/삼복독식 {gb['trio_hits']/gb['races']*100:.1f}%")
         print(f"    * 4위-5위 단층 격차별: {' | '.join(g_parts)}")
+    print("")
+    print("[9] 서울 전용 v4.8-SEOUL-TEST 심층 분해 (일별주로편차 + 상대속도30% + 동거리/200m+ + 직선500m 3F)")
+    print("  * 등급별 서울 GO 복승 성적 (현재 추천 조합 vs 축1-가치2 2조합):")
+    for gk in ("6등급", "5등급", "4등급", "3~1등급", "기타"):
+        bg = seoul_v48_diag["by_grade"][gk]
+        if bg["go"] <= 0:
+            continue
+        c_roi = bg["cur_ret"] / max(bg["cur_bets"], 1) * 100.0
+        v_roi = bg["cv2_ret"] / max(bg["cv2_bets"], 1) * 100.0
+        print(f"    - {gk:6s}: GO {bg['go']:3d}R | 추천 {bg['cur_hits']:2d}/{bg['cur_bets']:3d}조합(ROI {c_roi:5.1f}%) | 축1-가치2 {bg['cv2_hits']:2d}/{bg['cv2_bets']:3d}조합(ROI {v_roi:5.1f}%)")
+    ex_c = seoul_v48_diag["ex6_cur"]
+    ex_v = seoul_v48_diag["ex6_cv2"]
+    print(f"  * [국6등급 제외 합계] 추천: {ex_c['go']}R {ex_c['bets']}조합 적중 {ex_c['hits']}회 (ROI {ex_c['ret']/max(ex_c['bets'],1)*100:.1f}%) | 축1-가치2: {ex_v['go']}R {ex_v['bets']}조합 적중 {ex_v['hits']}회 (ROI {ex_v['ret']/max(ex_v['bets'],1)*100:.1f}%)")
+    for fk, flbl in (("fade_yes", "거품인기(Fade) 포착"), ("fade_no", "일반 GO 경주")):
+        bf = seoul_v48_diag["by_fade"][fk]
+        if bf["go"] > 0:
+            print(f"  * [{flbl}] {bf['go']}R | 추천 {bf['cur_hits']}/{bf['cur_bets']}조합(ROI {bf['cur_ret']/max(bf['cur_bets'],1)*100:.1f}%) | 축1-가치2 {bf['cv2_hits']}/{bf['cv2_bets']}조합(ROI {bf['cv2_ret']/max(bf['cv2_bets'],1)*100:.1f}%)")
     print("======================================================================")
 
 
